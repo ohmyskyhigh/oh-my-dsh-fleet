@@ -290,7 +290,7 @@ test('human gate rework is unlimited and never spends budget; manual retry never
 });
 
 test('P-74: Agent Gate rework is on by default (cap 3), explicit 0 disables, human Gate returns rework by default', () => {
-  const bare = reviewer => corePlan({ deliverables: [], nodes: [{ id: 'write', agentId: 'writer', dependsOn: [], task: { prompt: 'write' } }, { id: 'rev', agentId: 'rev', dependsOn: [], task: { prompt: 'review' } }], gates: [{ id: 'quality', from: ['write'], to: [], reviewer }] });
+  const bare = (reviewer, rework) => corePlan({ deliverables: [], nodes: [{ id: 'write', agentId: 'writer', dependsOn: [], task: { prompt: 'write' } }, { id: 'rev', agentId: 'rev', dependsOn: [], task: { prompt: 'review' } }], gates: [{ id: 'quality', from: ['write'], to: [], reviewer, ...(rework ? { rework } : {}) }] });
   const f = coreFixture(bare({ kind: 'agent', nodeId: 'rev' }));
   for (let i = 0; i < 3; i++) {
     completeWrite(f); returnGate(f, `round ${i}`);
@@ -309,6 +309,13 @@ test('P-74: Agent Gate rework is on by default (cap 3), explicit 0 disables, hum
   completeWrite(human); returnGate(human, 'please fix');
   assert.equal(human.runtime.reworkDue('t').length, 1, 'human return reworks by default');
   assert.equal(human.runtime.reworkDue('t')[0].autoRound, false);
+  // P-47: a human return is unlimited and never budgeted, so maxRounds is neither its switch nor its cap.
+  const humanZero = coreFixture(bare({ kind: 'human' }, { maxRounds: 0 }));
+  completeWrite(humanZero); returnGate(humanZero, 'please fix');
+  assert.equal(humanZero.projected().gates[0].rework.enabled, true, 'maxRounds 0 does not disable human rework');
+  assert.equal(humanZero.runtime.reworkDue('t').length, 1);
+  for (let i = 0; i < 3; i++) { humanZero.runtime.applyRework('t', 'quality'); completeWrite(humanZero); returnGate(humanZero, `fix ${i}`); }
+  assert.equal(humanZero.runtime.reworkDue('t').length, 1, 'human rework never runs out of budget');
 });
 
 test('P-75: a Node may reuse its own previous Session sequentially; sessionOwner resolves the latest Attempt', () => {
@@ -425,7 +432,7 @@ test('Service submitEvidence seals real bytes, increments versions and rejects n
   await fs.mkdir(path.join(f.wsDir, 'report'), { recursive: true });
   const file = path.join(f.wsDir, 'report', 'final.md'); const bytes = Buffer.from('real report content');
   await fs.writeFile(file, bytes);
-  const result = await f.service.submitEvidence({ sessionId, payload: { artifacts: [{ path: 'report/final.md', deliverableIndex: 0, mediaType: 'text/markdown' }], acceptanceResults: [{ criterion: 'ok', status: 'passed' }], verification: [{ command: 'check', exitCode: 0, source: 'agent-report' }] } });
+  const result = await f.service.submitEvidence({ sessionId, payload: { handoffText: 'Goal: write report. Work: drafted it. Result: report/final.md. Check: reviewed it. Next: read report.', artifacts: [{ path: 'report/final.md', deliverableIndex: 0, mediaType: 'text/markdown' }], acceptanceResults: [{ criterion: 'ok', status: 'passed' }], verification: [{ command: 'check', exitCode: 0, source: 'agent-report' }] } });
   assert.equal(result.artifacts[0].version, 1); assert.equal(result.artifacts[0].sha256, sha(bytes));
   const artifactId = result.artifacts[0].artifactId;
   const sealedPath = path.join(f.wsDir, '.fleet', 'tickets', ticketHash('t'), 'artifacts', artifactId, 'v1', 'final.md');
@@ -433,13 +440,20 @@ test('Service submitEvidence seals real bytes, increments versions and rejects n
   const handleFile = path.join(f.wsDir, FleetStore.handleFileRelPath('t', 'write'));
   const handle = JSON.parse(await fs.readFile(handleFile, 'utf8'));
   assert.equal(handle.nodeId, 'write'); assert.equal(handle.ticketId, 't');
+  const narrative = await fs.readFile(path.join(f.wsDir, result.completion.handoffFile.path), 'utf8');
+  assert.match(narrative, /Goal: write report/);
+  assert.equal(sha(Buffer.from(narrative)), result.completion.handoffFile.sha256);
+  assert.equal(handle.handoffFile.path, result.completion.handoffFile.path);
   assert.equal(handle.artifacts[0].artifactId, artifactId); assert.equal(handle.artifacts[0].version, 1); assert.equal(handle.artifacts[0].sha256, sha(bytes));
   // resubmit -> version 2, same artifactId
   await fs.writeFile(file, 'updated content');
-  const second = await f.service.submitEvidence({ sessionId, payload: { artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
+  const second = await f.service.submitEvidence({ sessionId, payload: { handoffText: 'Updated handoff after revision.', artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
   assert.equal(second.artifacts[0].artifactId, artifactId); assert.equal(second.artifacts[0].version, 2);
+  assert.notEqual(second.completion.handoffFile.path, result.completion.handoffFile.path);
+  assert.equal(second.completion.handoffFile.version, 2);
+  assert.equal(await fs.readFile(path.join(f.wsDir, result.completion.handoffFile.path), 'utf8'), narrative);
   // out-of-range index rejected
-  await assert.rejects(f.service.submitEvidence({ sessionId, payload: { artifacts: [{ path: 'report/final.md', deliverableIndex: 9 }] } }), e => e.code === 'invalid-input');
+  await assert.rejects(f.service.submitEvidence({ sessionId, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', artifacts: [{ path: 'report/final.md', deliverableIndex: 9 }] } }), e => e.code === 'invalid-input');
   // a planning/unknown Session is rejected (not a node attempt)
   await assert.rejects(f.service.submitEvidence({ sessionId: 'not-a-node-session', payload: {} }), e => e.code === 'session-scope');
   const ticket = await f.service.read('w', 't');
@@ -451,7 +465,7 @@ test('Service tick exports and records delivery, settles delivered, and a restar
   const sessionId = await startRunning(f);
   await fs.mkdir(path.join(f.wsDir, 'report'), { recursive: true });
   await fs.writeFile(path.join(f.wsDir, 'report', 'final.md'), 'deliver me');
-  await f.service.submitEvidence({ sessionId, payload: { artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
+  await f.service.submitEvidence({ sessionId, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
   f.sessions.set(sessionId, { status: 'completed', output: 'done' });
   await f.service.tick();
   let ticket = await f.service.read('w', 't');
@@ -479,7 +493,7 @@ test('Service delivery intent is durable: a receipt left before recording is rec
   const sessionId = await startRunning(f);
   await fs.mkdir(path.join(f.wsDir, 'report'), { recursive: true });
   await fs.writeFile(path.join(f.wsDir, 'report', 'final.md'), 'intent bytes');
-  const submitted = await f.service.submitEvidence({ sessionId, payload: { artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
+  const submitted = await f.service.submitEvidence({ sessionId, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', artifacts: [{ path: 'report/final.md', deliverableIndex: 0 }] } });
   f.sessions.set(sessionId, { status: 'completed', output: 'done' });
   // complete the node and persist a delivery intent + export, but stop before recordDelivery by
   // exercising the Store idempotency directly: a second export reuses the receipt.
@@ -555,7 +569,7 @@ test('downstream dispatch context carries upstream summary, handoff, artifact ve
   const writeSession = (await f.service.read('w', 't')).execution.nodes.write.attempts.at(-1).sessionId;
   await fs.mkdir(path.join(f.wsDir, 'report'), { recursive: true });
   await fs.writeFile(path.join(f.wsDir, 'report', 'out.md'), 'handed over');
-  await f.service.submitEvidence({ sessionId: writeSession, payload: { artifacts: [{ path: 'report/out.md' }], summary: 'Write complete', handoff: { note: 'ship reads the sealed report' } } });
+  await f.service.submitEvidence({ sessionId: writeSession, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', artifacts: [{ path: 'report/out.md' }], summary: 'Write complete', handoff: { note: 'ship reads the sealed report' } } });
   f.sessions.set(writeSession, { status: 'completed', output: 'done' });
   await f.service.tick();
   const shipSession = (await f.service.read('w', 't')).execution.nodes.ship.attempts.at(-1).sessionId;
@@ -565,7 +579,7 @@ test('downstream dispatch context carries upstream summary, handoff, artifact ve
   assert.ok(shipPrompt.includes('"summary":"Write complete"'), 'completion summary propagates');
   assert.ok(shipPrompt.includes('ship reads the sealed report'), 'handoff object propagates');
   assert.ok(/"artifacts":\[\{"artifactId":"a-/.test(shipPrompt), 'sealed artifact versions propagate');
-  assert.ok(shipPrompt.includes('Read it first'), 'downstream is instructed to read the handle file');
+  assert.ok(shipPrompt.includes('consult handleFile'), 'downstream can read the legacy handle file');
 });
 
 const reusePlan = (gateExtra = {}) => normalizePlan({ goal: 'g', deliverables: [], agents: { writer: { profile: { instructions: 'write' } }, rev: { profile: { instructions: 'review' } } }, nodes: [{ id: 'write', agentId: 'writer', dependsOn: [], task: { prompt: 'write' } }, { id: 'rev', agentId: 'rev', dependsOn: [], task: { prompt: 'review' } }], gates: [{ id: 'quality', from: ['write'], to: [], reviewer: { kind: 'agent', nodeId: 'rev' }, ...gateExtra }] });

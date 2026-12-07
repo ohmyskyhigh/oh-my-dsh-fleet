@@ -14,13 +14,14 @@ const copy = value => structuredClone(value);
 const now = () => new Date().toISOString();
 const inflight = d => ['created', 'submit-intent', 'submitted', 'uncertain'].includes(d?.phase);
 const finishedNode = status => status === 'completed' || status === 'skipped';
-// P-74: effective rework policy. Agent gates rework by default, capped at maxRounds (default 3;
-// explicit 0 disables). Human gates rework on every return unless explicitly disabled with 0.
+// P-47/P-74: the budget only constrains an Agent reviewer's own return loop (default 3, explicit 0
+// disables). A human reviewer's return always reworks: unlimited and never budgeted, so maxRounds is
+// neither an on/off switch nor a cap for a human gate.
 function reworkPolicy(definition) {
   const isAgent = definition.reviewer?.kind === 'agent';
   const declared = definition.rework?.maxRounds;
   const maxRounds = declared ?? (isAgent ? 3 : 0);
-  return { isAgent, maxRounds, enabled: isAgent ? maxRounds > 0 : declared !== 0 };
+  return { isAgent, maxRounds, enabled: isAgent ? maxRounds > 0 : true };
 }
 const finishedGate = status => status === 'passed' || status === 'skipped';
 const skippedItem = (execution, item) => Boolean(item?.whenNodeRuns && execution.nodes[item.whenNodeRuns]?.status === 'skipped');
@@ -614,7 +615,7 @@ export class FleetCore {
     const revision = t.revision;
     t.execution ??= { currentConfigRevision: revision, configurations: {}, nodes: {}, gates: {} };
     t.execution.currentConfigRevision = revision;
-    t.execution.configurations[revision] = { frozenAt: now(), plan: copy(t.plan), rules, sourceRefs: this.#effectiveSources(t) };
+    t.execution.configurations[revision] = { frozenAt: now(), plan: copy(t.plan), rules, sourceRefs: this.#effectiveSources(t), handoffContract: 1 };
     for (const n of t.plan.nodes) {
       const state = t.execution.nodes[n.id] ??= { status: 'pending', attempts: [], thread: [] };
       if (state.status === 'skipped') state.status = 'pending';
@@ -811,7 +812,7 @@ export class FleetCore {
       acknowledgeChange: () => fail('control-locked', 'Execution configuration is frozen; stop before editing.'),
       submitEvidence: sealed => {
         active(); const data = object(sealed, 'evidence');
-        requireThat(Object.keys(data).every(k => ['artifacts', 'acceptanceResults', 'verification', 'summary', 'handoff'].includes(k)), 'invalid-input', 'Unexpected evidence field.');
+        requireThat(Object.keys(data).every(k => ['artifacts', 'acceptanceResults', 'verification', 'summary', 'handoff', 'handoffText', 'handoffFile'].includes(k)), 'invalid-input', 'Unexpected evidence field.');
         const arts = data.artifacts ?? []; requireThat(Array.isArray(arts), 'invalid-input', 'evidence.artifacts must be an array.');
         const frozenPlan = frozen.plan, declared = frozenPlan.deliverables ?? [];
         t.execution.artifacts ??= {}; t.execution.deliverables ??= {};
@@ -844,7 +845,9 @@ export class FleetCore {
         for (const v of verification) { object(v, 'verification'); text(v.command, 'verification.command'); requireThat(v.source === 'agent-report', 'invalid-input', "verification.source must be 'agent-report'; host-verified is reserved."); if (v.exitCode !== undefined) requireThat(Number.isSafeInteger(v.exitCode), 'invalid-input', 'verification.exitCode must be a safe integer.'); if (v.output !== undefined) requireThat(typeof v.output === 'string', 'invalid-input', 'verification.output must be text.'); }
         if (data.summary !== undefined) text(data.summary, 'summary');
         if (data.handoff !== undefined) object(data.handoff, 'handoff');
-        const completion = { submittedAt: now(), configRevision: attempt.configRevision, nodeId, acceptanceResults: copy(acceptanceResults), artifactRefs: copy(refs), verification: copy(verification), ...(data.summary !== undefined ? { summary: data.summary } : {}), ...(data.handoff !== undefined ? { handoff: copy(data.handoff) } : {}), evidenceKind: 'agent-report' };
+        if (data.handoffText !== undefined) text(data.handoffText, 'handoffText');
+        if (data.handoffFile !== undefined) { object(data.handoffFile, 'handoffFile'); text(data.handoffFile.path, 'handoffFile.path'); text(data.handoffFile.sha256, 'handoffFile.sha256'); requireThat(Number.isSafeInteger(data.handoffFile.version) && data.handoffFile.version > 0, 'invalid-input', 'handoffFile.version must be positive.'); }
+        const completion = { submittedAt: now(), configRevision: attempt.configRevision, nodeId, acceptanceResults: copy(acceptanceResults), artifactRefs: copy(refs), verification: copy(verification), ...(data.summary !== undefined ? { summary: data.summary } : {}), ...(data.handoff !== undefined ? { handoff: copy(data.handoff) } : {}), ...(data.handoffText !== undefined ? { handoffText: data.handoffText } : {}), ...(data.handoffFile !== undefined ? { handoffFile: copy(data.handoffFile) } : {}), evidenceKind: 'agent-report' };
         attempt.completion = completion; this.#touch(t); this.#event(t, 'node-evidence-submitted', actor, { nodeId, attemptId: attempt.id, artifactRefs: copy(refs) });
         return { artifacts: copy(refs), completion: copy(completion) };
       },
@@ -1235,6 +1238,30 @@ export class FleetCore {
       gateReady: (id, gateId) => this.#sourcesComplete(this.#ticket(ws,id), gateId),
       advanceLogic: id => { const t = this.#ticket(ws,id); const changed = this.#advanceLogic(t); if (changed) this.#settle(t); return changed; },
       runnable: id => { const t = this.#ticket(ws, id); return Object.keys(t.execution?.nodes ?? {}).filter(n => this.#runnable(t, n)); },
+      reserveMainSession: (id, data) => {
+        const t = this.#ticket(ws, id), d = object(data, 'main session intent');
+        requireThat(Object.keys(d).every(k => ['sessionId', 'configRevision'].includes(k)), 'invalid-input', 'Unexpected main session intent field.');
+        text(d.sessionId, 'mainSession.sessionId');
+        requireThat(d.configRevision === t.execution.currentConfigRevision, 'state-conflict', 'Main Agent must belong to the current configuration.');
+        requireThat(t.execution.mainSession?.configRevision !== d.configRevision && t.execution.mainSessionIntent?.configRevision !== d.configRevision, 'state-conflict', 'Main Agent creation is already recorded.');
+        t.execution.mainSessionIntent = copy(d); this.#touch(t); return copy(d);
+      },
+      setMainSession: (id, data) => {
+        const t = this.#ticket(ws, id), d = object(data, 'main session');
+        requireThat(Object.keys(d).every(k => ['sessionId', 'configRevision'].includes(k)), 'invalid-input', 'Unexpected main session field.');
+        text(d.sessionId, 'mainSession.sessionId');
+        requireThat(Number.isSafeInteger(d.configRevision), 'invalid-input', 'mainSession.configRevision must be an integer.');
+        requireThat(d.configRevision === t.execution.currentConfigRevision, 'state-conflict', 'Main Agent must belong to the current configuration.');
+        const existing = t.execution.mainSession;
+        if (existing?.configRevision === d.configRevision) requireThat(existing.sessionId === d.sessionId, 'state-conflict', 'This configuration already has a Main Agent.');
+        const intent = t.execution.mainSessionIntent;
+        if (intent?.configRevision === d.configRevision) {
+          requireThat(intent.sessionId === d.sessionId, 'state-conflict', 'Main Agent identity must match the recorded creation intent.');
+          delete t.execution.mainSessionIntent;
+        }
+        t.execution.mainSession = { sessionId: d.sessionId, configRevision: d.configRevision };
+        this.#touch(t); return copy(t.execution.mainSession);
+      },
       claimNode: (id, nodeId) => { const t = this.#ticket(ws, id), n = this.#node(t, nodeId); requireThat(this.#runnable(t, nodeId), 'not-runnable', 'Node is not ready for dispatch.'); const attempt = { id: randomUUID(), configRevision: t.execution.currentConfigRevision, startedAt: now(), sessionId: null, status: 'running' }; const scoped = this.#dependencyReadiness(t, nodeId).ticketIds;
         if (scoped.length || n.dependencyInputs) n.dependencyInputs = scoped.map(id => n.dependencyInputs?.find(input => input.ticketId === id) ?? t.execution.dependencyInputs?.find(input => input.ticketId === id) ?? this.#upstreamInputs(t,[id])[0]);
         const inputs = new Map([...(t.execution.dependencyInputs ?? []), ...(n.dependencyInputs ?? [])].map(input => [input.ticketId, input]));

@@ -6,9 +6,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createDshAdapter } from '../../src/fleet-dsh-adapter.js';
-import { FleetService } from '../../src/fleet-service.js';
-import { registerFleetDashboardApi } from '../../src/fleet-dashboard-api.js';
+import { createDshAdapter } from '../src/fleet-dsh-adapter.js';
+import { FleetService } from '../src/fleet-service.js';
+import { registerFleetDashboardApi } from '../src/fleet-dashboard-api.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(import.meta.url);
@@ -100,7 +100,7 @@ export async function createFleetUIFixture({scheduleAdapter={}}={}) {
     ['waiting', '核对发布清单与测试证据'], ['failed', '处理上游接口连接失败'],
     ['draft', '准备下一轮文档和源码审查'], ['delivered', '交付工作区数据报告'], ['returned', '补充缺失的验收依据'],
     ['stale', '复核过期审核结论'], ['evidence', '凭证据完成人工审核']
-  ]) await saveSeed('alpha',id,goal,id==='evidence'?{gates:clone(evidenceGates)}:id==='returned'?{gates:clone(definition.gates).map(g=>({...g,rework:{maxRounds:0}}))}:{});
+  ]) await saveSeed('alpha',id,goal,id==='evidence'?{gates:clone(evidenceGates)}:id==='returned'?{gates:clone(definition.gates).map(g=>({...g,reviewer:{kind:'agent',nodeId:'ship'},rework:{maxRounds:0}}))}:{});
   // 0.7.0 clarity seed: dual-layer deliverables, node summaries and model selections (kept draft until the browser check starts it).
   const clarityAgents = clone(agents);
   clarityAgents.writer.profile.modelSelection = { provider: 'fixture', model: 'fixture-default', reasoningEffort: 'low' };
@@ -134,7 +134,7 @@ export async function createFleetUIFixture({scheduleAdapter={}}={}) {
     await fs.writeFile(path.join(workspacePaths.alpha, file.name), file.content);
     const ticket = await service.read('alpha', ticketId);
     const sessionId = ticket.execution.nodes[nodeId].attempts.at(-1).sessionId;
-    return service.submitEvidence({ sessionId, payload: { artifacts: [{ path: file.name, deliverableIndex: 0, mediaType: 'text/markdown' }], ...evidencePayload } });
+    return service.submitEvidence({ sessionId, payload: { handoffText: 'Goal, work, result, checks and handover recorded by the fixture.', artifacts: [{ path: file.name, deliverableIndex: 0, mediaType: 'text/markdown' }], ...evidencePayload } });
   }
   await submitNodeEvidence('delivered', 'build', { name: 'delivered-report.md', content: '# Delivered report v1\n' });
   const staleV1 = await submitNodeEvidence('stale', 'build', { name: 'stale-report-v1.md', content: '# Stale report v1\n' });
@@ -149,7 +149,8 @@ export async function createFleetUIFixture({scheduleAdapter={}}={}) {
   const inspect=host.adapter.inspect;
   host.adapter.inspect=input=>input.sessionId===historical.sessionId?native.inspect(input):inspect(input);
   await settle('alpha', 'failed', 'build', { status: 'failed', error: 'Fixture upstream connection failure; retry after recovery.' });
-  await human('alpha', 'reviewGate', ['returned', 'quality', 'returned', '缺少校验结果，保留此意见供人工决定时核对。']);
+  const returnedReview = (await service.read('alpha', 'returned')).execution.gates.quality.dispatch;
+  host.sessions.set(returnedReview.sessionId, { status: 'completed', output: JSON.stringify({ decision: 'returned', evidence: '缺少校验结果，保留此意见供人工决定时核对。' }) });
   await human('alpha', 'reviewGate', ['delivered', 'quality', 'passed', '交付证据齐全。']);
   // P-45: an explicit older binding stays stale against the newer sealed version and blocks delivery.
   await human('alpha', 'reviewGate', ['stale', 'quality', 'passed', { text: 'Reviewed the older version.', artifactRefs: [{ artifactId: staleV1.artifacts[0].artifactId, version: 1, sha256: staleV1.artifacts[0].sha256 }] }]);

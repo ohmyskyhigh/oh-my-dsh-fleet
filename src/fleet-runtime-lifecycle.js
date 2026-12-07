@@ -11,7 +11,7 @@ export function resolveFleetRoot({ rootPath, envRoot = process.env.FLEET_ROOT, p
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.relative(a, b) === '';
 
 /** Owns discovery and execution scheduling. Read requests never initialize or sync. */
-export function createFleetRuntimeLifecycle({ workspaceRegistry, profileDir, rootPath, envRoot = process.env.FLEET_ROOT, adapter, maxParallel = 2, pollMs = 1000, logger, openService = options => FleetService.open(options), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+export function createFleetRuntimeLifecycle({ workspaceRegistry, profileDir, rootPath, envRoot = process.env.FLEET_ROOT, adapter, maxParallel = 2, pollMs = 1000, subagentTopology = false, logger, openService = options => FleetService.open(options), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   let opening, openingError, service, timer, cycle, closing, stopped = false;
   const warn = error => logger?.warn?.(`Fleet lifecycle: ${error.message ?? error}`);
   async function mappings() {
@@ -29,10 +29,10 @@ export function createFleetRuntimeLifecycle({ workspaceRegistry, profileDir, roo
     const expected = service?.health.paths.workspacePaths[input.workspaceId];
     const current = workspaceRegistry.get(input.workspaceId);
     if (!expected || !samePath(current?.path, expected)) throw new Error('Host Workspace was removed or relocated; dispatch is suspended.');
-    if (!(await stat(expected)).isDirectory() || !samePath(workspaceRegistry.get(input.workspaceId)?.path, expected)) throw new Error('Host Workspace is no longer available; dispatch is suspended.');
+    if (!(await stat(expected)).isDirectory() || stopped || !samePath(workspaceRegistry.get(input.workspaceId)?.path, expected)) throw new Error('Host Workspace is no longer available or Fleet is closing; dispatch is suspended.');
   }
   const guardedAdapter = { ...adapter };
-  for (const name of ['create', 'submit', 'message', 'recover']) if (typeof adapter[name] === 'function') guardedAdapter[name] = async input => { await admitDispatch(input); return adapter[name](input); };
+  for (const name of ['create', 'submit', 'message', 'recover', 'spawnChild', 'promptMain', 'ensureSession', 'recoverMainSession']) if (typeof adapter[name] === 'function') guardedAdapter[name] = async input => { await admitDispatch(input); return adapter[name](input); };
   async function synchronize(active) {
     const current = await mappings();
     if (stopped) return;
@@ -67,7 +67,7 @@ export function createFleetRuntimeLifecycle({ workspaceRegistry, profileDir, roo
         const selectedRoot = resolveFleetRoot({ rootPath, envRoot, profileDir });
         const workspacePaths = await mappings();
         if (stopped) throw new Error('Fleet runtime is closing.');
-        const opened = await openService({ rootPath: selectedRoot, workspacePaths, adapter: guardedAdapter, maxParallel, autoStart: false });
+        const opened = await openService({ rootPath: selectedRoot, workspacePaths, adapter: guardedAdapter, maxParallel, subagentTopology, autoStart: false });
         if (stopped) { await opened.close(); throw new Error('Fleet runtime is closing.'); }
         service = opened; schedule(); return opened;
       })().catch(error => { openingError = error; opening = undefined; throw error; });

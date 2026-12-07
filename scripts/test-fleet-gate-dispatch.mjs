@@ -96,7 +96,7 @@ test('shared reviewers run each frozen Gate with its own task, artifact input, m
   const writeSession = started.execution.nodes.write.attempts.at(-1).sessionId;
   const updated = await f.service.human('w', 'human', 'setPendingNodeModel', ['t', 'qa', outlineModel, started.revision]);
   await fs.writeFile(path.join(f.workspace, 'draft.md'), 'Editorial draft');
-  const submitted = await f.service.submitEvidence({ sessionId: writeSession, payload: { artifacts: [{ path: 'draft.md' }], handoff: { brief: 'Approved brief revision 1' } } });
+  const submitted = await f.service.submitEvidence({ sessionId: writeSession, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', artifacts: [{ path: 'draft.md' }], handoff: { brief: 'Approved brief revision 1' } } });
   f.results.set(writeSession, { status: 'completed', output: 'draft submitted' });
   await f.service.tick();
   const running = await f.service.read('w', 't');

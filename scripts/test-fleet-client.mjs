@@ -209,13 +209,15 @@ test('deliveryGapInfo gates override to the settlement edge and lists unbound/st
 test('applyGatePolicy/applyTaskContract/applyDeliveryTarget produce save-valid plans and reject bad shapes',()=>{
   const plan={contractVersion:3,goal:'g',inputs:{},deliverables:[],criteria:[],agents:{},nodes:[{id:'build',agentId:'w',dependsOn:[],task:{prompt:'p'}}],gates:[{id:'q',from:['build'],to:[],reviewer:{kind:'human'}}]};
   const gated=applyGatePolicy(plan,'q',{requireEvidence:true,rework:{maxRounds:3,targetNodes:['build'],scopeNote:'only the report'}});
-  assert.equal(gated.gates[0].requireEvidence,true);assert.deepEqual(gated.gates[0].rework,{maxRounds:3,targetNodes:['build'],scopeNote:'only the report'});
+  assert.equal(gated.gates[0].requireEvidence,true);assert.deepEqual(gated.gates[0].rework,{targetNodes:['build'],scopeNote:'only the report'});
   assert.equal(validatePlan(gated,{mode:'save'}).valid,true);
   const cleared=applyGatePolicy(gated,'q',{requireEvidence:false,rework:null});
   assert.equal(cleared.gates[0].requireEvidence,undefined);assert.equal(cleared.gates[0].rework,undefined);
-  assert.throws(()=>applyGatePolicy(plan,'q',{rework:{maxRounds:-1}}),/safe integer/);
-  assert.deepEqual(applyGatePolicy(plan,'q',{rework:{maxRounds:0}}).gates[0].rework,{maxRounds:0});
-  assert.deepEqual(applyGatePolicy(plan,'q',{rework:{maxRounds:2,reworkSession:'new'}}).gates[0].rework,{maxRounds:2,reworkSession:'new'});
+  const agentPlan=structuredClone(plan);
+  agentPlan.gates[0].reviewer={kind:'agent',nodeId:'build'};
+  assert.throws(()=>applyGatePolicy(agentPlan,'q',{rework:{maxRounds:-1}}),/safe integer/);
+  assert.deepEqual(applyGatePolicy(agentPlan,'q',{rework:{maxRounds:0}}).gates[0].rework,{maxRounds:0});
+  assert.deepEqual(applyGatePolicy(plan,'q',{rework:{maxRounds:0,reworkSession:'new'}}).gates[0].rework,{reworkSession:'new'});
   assert.throws(()=>applyGatePolicy(plan,'q',{rework:{maxRounds:2,reworkSession:'sometimes'}}),/reuse/);
   assert.throws(()=>applyGatePolicy(plan,'q',{rework:{maxRounds:2,targetNodes:['ghost']}}),/reference plan nodes/);
   assert.throws(()=>applyGatePolicy(plan,'missing',{}),/Unknown gate/);

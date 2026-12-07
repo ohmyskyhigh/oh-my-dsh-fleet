@@ -30,6 +30,7 @@ function harness(options = {}) {
     saveDraftWithScope: invoke('saveDraftWithScope', { id: 'draft', revision: 2 }),
     read: invoke('read', (_ws, id) => id ? exampleTicket() : [exampleTicket()]),
     human: invoke('human', (_ws, _user, action, args) => ({ action, args })),
+    relayGateDecision: invoke('relayGateDecision', { status: 'passed', reviews: [] }),
     submitEvidence: invoke('submitEvidence', { artifacts: [], completion: { evidenceKind: 'agent-report' } }),
     agentStart: invoke('agentStart', (_ws, _sid, id) => projectTicket({ id, workspaceId: actualContext.workspaceId, originSessionId: actualContext.sessionId, status: 'draft', revision: 2, plan: normalizePlan({ goal: 'Test Ticket' }), execution: null, activity: [] })),
     agentStop: invoke('agentStop', (_ws, _sid, id) => projectTicket({ id, workspaceId: actualContext.workspaceId, originSessionId: actualContext.sessionId, status: 'stop-requested', revision: 3, plan: normalizePlan({ goal: 'Test Ticket' }), execution: null, activity: [] })),
@@ -84,14 +85,14 @@ for (const [command, method, args] of controls) test(`native /fleet ${method} is
   assert.deepEqual(JSON.parse(result.text), { action: method, args });
 });
 
-test('Agent registry exposes the ten Fleet tools with canonical text schema/render', async () => {
+test('Agent registry exposes the eleven Fleet tools with canonical text schema/render', async () => {
   const h = harness({ presets: { list: async () => [{ id: 'preset' }] } });
-  assert.deepEqual(new Set(h.tools.keys()), new Set(['fleet_catalog', 'fleet_status', 'fleet_thread', 'fleet_submit', 'fleet_start', 'fleet_stop', 'fleet_retry', 'fleet_admin', 'fleet_draft', 'fleet_schedule']));
+  assert.deepEqual(new Set(h.tools.keys()), new Set(['fleet_catalog', 'fleet_status', 'fleet_thread', 'fleet_submit', 'fleet_start', 'fleet_stop', 'fleet_retry', 'fleet_admin', 'fleet_draft', 'fleet_schedule', 'fleet_gate_decision']));
   assert.equal(h.tools.has('fleet_prepare'), false, 'the prepare bypass is removed');
   assert.deepEqual([...h.commands.keys()], ['fleet']);
   for (const forbidden of ['fleet_resume', 'fleet_pass', 'fleet_review', 'fleet_change', 'fleet_root_agent', 'fleet_root_flow']) assert.equal(h.tools.has(forbidden), false);
   assert.equal(h.definitions.length, h.tools.size, 'all tools pass through defineTool');
-  for (const [name, args] of [['fleet_catalog', {}], ['fleet_status', {}], ['fleet_thread', { ticketId: 'ticket', nodeId: 'build' }], ['fleet_submit', {}], ['fleet_start', { ticketId: 'ticket' }], ['fleet_stop', { ticketId: 'ticket' }], ['fleet_retry', { ticketId: 'ticket', nodeId: 'build', reason: 'User asked to redo it' }], ['fleet_draft', { action: 'read' }], ['fleet_schedule', scheduleArgs]]) {
+  for (const [name, args] of [['fleet_catalog', {}], ['fleet_status', {}], ['fleet_thread', { ticketId: 'ticket', nodeId: 'build' }], ['fleet_submit', {}], ['fleet_start', { ticketId: 'ticket' }], ['fleet_stop', { ticketId: 'ticket' }], ['fleet_retry', { ticketId: 'ticket', nodeId: 'build', reason: 'User asked to redo it' }], ['fleet_draft', { action: 'read' }], ['fleet_schedule', scheduleArgs], ['fleet_gate_decision', { ticketId: 'ticket', gateId: 'gate', decision: 'passed', userAnswer: 'yes', reviewToken: 'abc123abc123' }]]) {
     const definition = h.tools.get(name), result = await h.tool(name, args);
     parsed(result);
     assert.deepEqual(definition.output.schema, { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } }, `${name} canonical schema`);

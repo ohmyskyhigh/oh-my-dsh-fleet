@@ -8,8 +8,7 @@ const source = await readFile(new URL('../src/fleet-workspace-nav.js', import.me
 const script = source.replace('export function mountWorkspaceDashboardLinks(', 'window.mountWorkspaceDashboardLinks = function mountWorkspaceDashboardLinks(');
 let browser;
 before(async () => {
-  const executablePath = process.env.FLEET_TEST_BROWSER;
-  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+  browser = await chromium.launch({headless:true, executablePath:process.env.FLEET_TEST_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
 });
 after(async () => { await browser?.close(); });
 

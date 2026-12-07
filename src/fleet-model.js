@@ -451,12 +451,13 @@ export function projectTicket(ticket, { configRevision = ticket?.execution?.curr
   const gates = (Array.isArray(validPlan.gates) ? validPlan.gates : []).map(g => {
     const merged = { ...clone(g), ...(t.execution?.gates?.[g.id] ?? { status: 'pending', reviews: [], humanOverride: null, history: [] }), id: g.id };
     merged.coverage = gateCoverage(merged, artifacts, nodes);
-    // P-74/P-75: rework is on by default. Agent gates cap at maxRounds (default 3, explicit 0 disables);
-    // human gates rework on every return unless explicitly disabled with 0. Session reuse defaults to "reuse".
+    // P-74/P-75: rework is on by default. An Agent gate caps its own return loop at maxRounds
+    // (default 3, explicit 0 disables). A human gate's return always reworks: unlimited, so maxRounds
+    // is neither its switch nor its cap. Session reuse defaults to "reuse".
     const isAgentGate = g.reviewer?.kind === 'agent';
     const declaredRounds = g.rework?.maxRounds;
     const effectiveRounds = declaredRounds ?? (isAgentGate ? 3 : 0);
-    merged.rework = { enabled: isAgentGate ? effectiveRounds > 0 : declaredRounds !== 0, maxRounds: effectiveRounds, autoReworkRounds: merged.autoReworkRounds ?? 0, unlimited: !isAgentGate, reworkSession: g.rework?.reworkSession ?? 'reuse', ...(g.rework?.scopeNote !== undefined ? { scopeNote: g.rework.scopeNote } : {}) };
+    merged.rework = { enabled: isAgentGate ? effectiveRounds > 0 : true, maxRounds: effectiveRounds, autoReworkRounds: merged.autoReworkRounds ?? 0, unlimited: !isAgentGate, reworkSession: g.rework?.reworkSession ?? 'reuse', ...(g.rework?.scopeNote !== undefined ? { scopeNote: g.rework.scopeNote } : {}) };
     merged.reviewSession = g.reviewSession ?? 'reuse';
     return merged;
   });

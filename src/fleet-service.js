@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { FleetCore, FleetCoreError, migrateState, defaultSettings, normalizeSettings, nativeProgressRow, assertStart } from './fleet-core.js';
+import { capabilityScopeOf } from './fleet-capability-policy.js';
 import { projectTicket, projectTemplate, effectiveModelSelection, effectiveGateModelSelection, readableTitle, seriesRecurrence, validatePlan } from './fleet-model.js';
 import { FleetStore, jsonClone, ticketFilename } from './fleet-store.js';
 
@@ -199,14 +200,14 @@ export class FleetPersistence {
 /** Serialized domain transactions. Only committed state may cause external execution. */
 export class FleetService {
   #reconciled = new Map();
-  #owner = { pid: process.pid, serviceId: randomUUID() }; #store; #adapter; #core; #queue = Promise.resolve(); #timer; #closed = false; #fault = null; #parallel; #ticking; #lastError = null;
-  static async open({ rootPath, workspacePaths, adapter, maxParallel = 2, pollMs = 1000, autoStart = true, beforePublish }) {
+  #owner = { pid: process.pid, serviceId: randomUUID() }; #store; #adapter; #core; #queue = Promise.resolve(); #timer; #closed = false; #fault = null; #parallel; #ticking; #lastError = null; #subagents = false; #progress = new Map(); #reporting = new Set();
+  static async open({ rootPath, workspacePaths, adapter, maxParallel = 2, pollMs = 1000, autoStart = true, subagentTopology = false, beforePublish }) {
     guard(adapter && ['create', 'submit', 'inspect', 'cancel', 'message'].every(k => typeof adapter[k] === 'function'), 'invalid-adapter', 'Execution adapter is incomplete.');
     guard(Number.isInteger(maxParallel) && maxParallel >= 1 && maxParallel <= 16, 'invalid-input', 'maxParallel must be 1..16.');
     const store = await FleetPersistence.open({ rootPath, workspacePaths, beforePublish });
     try {
       const state = await store.load();
-      const service = new FleetService(store, adapter, state ? FleetCore.fromState(state) : new FleetCore(), maxParallel);
+      const service = new FleetService(store, adapter, state ? FleetCore.fromState(state) : new FleetCore(), maxParallel, subagentTopology);
       if (autoStart) {
         service.#timer = setInterval(() => { service.tick().catch(() => {}); }, Math.max(100, pollMs));
         service.#timer.unref?.();
@@ -214,7 +215,7 @@ export class FleetService {
       return service;
     } catch (error) { await store.close(); throw error; }
   }
-  constructor(store, adapter, core, maxParallel) { this.#store = store; this.#adapter = adapter; this.#core = core; this.#parallel = maxParallel; liveServices.add(this.#owner.serviceId); }
+  constructor(store, adapter, core, maxParallel, subagentTopology = false) { this.#store = store; this.#adapter = adapter; this.#core = core; this.#parallel = maxParallel; this.#subagents = subagentTopology === true && typeof adapter.spawnChild === 'function'; liveServices.add(this.#owner.serviceId); }
   get health() { return { ready: !this.#closed && !this.#fault, error: this.#fault, lastExecutionError: this.#lastError, paths: this.#store.paths }; }
   #enqueue(fn, allowFault = false) {
     const task = this.#queue.then(async () => {
@@ -224,13 +225,19 @@ export class FleetService {
     });
     this.#queue = task.catch(() => {}); return task;
   }
-  async #refresh() { this.#core = FleetCore.fromState(await this.#store.load()); }
+  #reviewWaits = new Set();
+  async #refresh() {
+    this.#core = FleetCore.fromState(await this.#store.load());
+    this.#invalidateReviewWaits();
+  }
   async #commit(scope, fn) {
     try {
       const { result, state } = await this.#store.transact(scope, fn);
-      this.#core = FleetCore.fromState(state); return result;
+      this.#core = FleetCore.fromState(state);
+      this.#invalidateReviewWaits();
+      return result;
     } catch (error) {
-      if (!error.code || !['store-busy', 'invalid-input', 'unsupported-contract', 'legacy-plan', 'stale-revision', 'control-locked', 'ticket-referenced', 'unknown-ticket', 'unknown-series', 'scope-required', 'dependency-wait', 'unknown-workspace', 'unknown-node', 'unknown-gate', 'unknown-agent', 'unknown-flow', 'state-conflict', 'not-running', 'not-runnable', 'stale-attempt', 'stale-dispatch', 'not-reviewable', 'invalid-flow', 'incomplete-plan', 'unsupported-profile', 'completed-work-conflict', 'repair-required', 'duplicate-id', 'draft-scope', 'session-conflict', 'evidence-required', 'session-scope', 'admin-required', 'unknown-admin'].includes(error.code)) this.#fault = `Fleet persistence failed; dispatch paused: ${errorText(error)}`;
+      if (!error.code || !['store-busy', 'invalid-input', 'unsupported-contract', 'legacy-plan', 'stale-revision', 'control-locked', 'ticket-referenced', 'unknown-ticket', 'unknown-series', 'scope-required', 'dependency-wait', 'unknown-workspace', 'unknown-node', 'unknown-gate', 'unknown-agent', 'unknown-flow', 'state-conflict', 'not-running', 'not-runnable', 'stale-attempt', 'stale-dispatch', 'stale-review', 'not-reviewable', 'invalid-flow', 'incomplete-plan', 'unsupported-profile', 'completed-work-conflict', 'repair-required', 'duplicate-id', 'draft-scope', 'session-conflict', 'evidence-required', 'session-scope', 'admin-required', 'unknown-admin'].includes(error.code)) this.#fault = `Fleet persistence failed; dispatch paused: ${errorText(error)}`;
       throw error;
     }
   }
@@ -251,11 +258,13 @@ export class FleetService {
       guard(owner?.workspaceId === ws && owner.ticketId === ticketId && owner.nodeId === nodeId && owner.attemptId === attemptId, 'session-scope', 'Session ownership does not match the requested attempt.');
       const frozen = ticket.execution.configurations[attempt.configRevision ?? attempt.legacyConfigRevision];
       const definition = frozen?.plan?.nodes.find(n => n.id === nodeId) ?? node.legacyDefinition;
-      return { sessionId: attempt.sessionId, actor: { kind: 'agent', nodeId, attemptId, agentId: definition?.agentId ?? null } };
+      const dispatch = attempt.dispatch;
+      const initialMessageId = dispatch?.detail?.subagent ? dispatch.detail.initialMessageId ?? dispatch.messageId : undefined;
+      return { sessionId: attempt.sessionId, initialMessageId, actor: { kind: 'agent', nodeId, attemptId, agentId: definition?.agentId ?? null } };
     }, true);
     if (!scope) return [];
     const requestId = `fleet-${attemptId}`;
-    const result = await this.#adapter.inspect({ sessionId: scope.sessionId, requestId, progressAnchor: requestId });
+    const result = await this.#adapter.inspect({ sessionId: scope.sessionId, requestId, progressAnchor: requestId, ...(scope.initialMessageId ? { messageId: scope.initialMessageId, progressMessageId: scope.initialMessageId } : {}) });
     return (result.progress ?? []).map(item => nativeProgressRow(item, scope.actor)).filter(Boolean);
   }
   ownsSession(sessionId) { return this.#enqueue(async () => { await this.#refresh(); return Boolean(this.#core.sessionOwner(sessionId)); }, true); }
@@ -277,7 +286,11 @@ export class FleetService {
       guard(frozen?.plan, 'stale-attempt', 'Attempt configuration is unavailable.');
       const declared = frozen.plan.deliverables ?? [];
       guard(data && typeof data === 'object' && !Array.isArray(data), 'invalid-input', 'Expected an evidence payload.');
-      guard(Object.keys(data).every(k => ['artifacts', 'acceptanceResults', 'verification', 'summary', 'handoff'].includes(k)), 'invalid-input', 'Unexpected evidence field.');
+      guard(Object.keys(data).every(k => ['artifacts', 'acceptanceResults', 'verification', 'summary', 'handoff', 'handoffText'].includes(k)), 'invalid-input', 'Unexpected evidence field.');
+      // Executions frozen from this version on require the Agent-written handoff; older frozen
+// configurations keep their previous optional behaviour.
+      if (frozen.handoffContract === 1) guard(typeof data.handoffText === 'string' && data.handoffText.trim(), 'invalid-input', 'A handoff is required: purpose and goal, what was done, result or achieved state with locations, self-checks against acceptance criteria, and how the next Agent takes over.');
+      else if (data.handoffText !== undefined) guard(typeof data.handoffText === 'string' && data.handoffText.trim(), 'invalid-input', 'handoffText must be nonempty.');
       const arts = data.artifacts ?? []; guard(Array.isArray(arts), 'invalid-input', 'evidence.artifacts must be an array.');
       const existing = ticket.execution.artifacts ?? {}, sealed = [];
       for (const item of arts) {
@@ -296,8 +309,10 @@ export class FleetService {
       const latestArtifacts = new Map(Object.entries(existing).filter(([, a]) => a.nodeId === owner.nodeId).map(([artifactId, a]) => { const v = a.versions.at(-1); return [artifactId, { artifactId, version: v?.version, sha256: v?.sha256, snapshotPath: v?.snapshotPath, sourcePath: a.sourcePath, deliverableIndex: a.deliverableIndex ?? null }]; }));
       for (const s of sealed) latestArtifacts.set(s.artifactId, { artifactId: s.artifactId, version: s.version, sha256: s.sha256, snapshotPath: s.snapshotPath, sourcePath: s.sourcePath, deliverableIndex: s.deliverableIndex ?? null });
       // Default handle file: always written on submit so downstream Agents and the user can read the latest handoff from disk.
-      await FleetStore.writeHandleFile({ workspaceDir, ticketId: owner.ticketId, nodeId: owner.nodeId, handle: { schema: 1, ticketId: owner.ticketId, nodeId: owner.nodeId, attemptId: owner.attemptId, updatedAt: new Date().toISOString(), summary: data.summary ?? null, handoff: data.handoff ?? null, artifacts: [...latestArtifacts.values()] } });
-      const sealedPayload = { artifacts: sealed, ...(data.acceptanceResults !== undefined ? { acceptanceResults: data.acceptanceResults } : {}), ...(data.verification !== undefined ? { verification: data.verification } : {}), ...(data.summary !== undefined ? { summary: data.summary } : {}), ...(data.handoff !== undefined ? { handoff: data.handoff } : {}) };
+      const handoffVersion = Math.max(0, ...node.attempts.map(a => a.completion?.handoffFile?.version ?? 0)) + 1;
+      const handoffFile = data.handoffText === undefined ? null : await FleetStore.writeHandoffFile({ workspaceDir, ticketId: owner.ticketId, nodeId: owner.nodeId, attemptId: owner.attemptId, version: handoffVersion, text: data.handoffText, artifacts: [...latestArtifacts.values()] });
+      await FleetStore.writeHandleFile({ workspaceDir, ticketId: owner.ticketId, nodeId: owner.nodeId, handle: { schema: 1, ticketId: owner.ticketId, nodeId: owner.nodeId, attemptId: owner.attemptId, updatedAt: new Date().toISOString(), summary: data.summary ?? null, handoff: data.handoff ?? null, handoffFile, artifacts: [...latestArtifacts.values()] } });
+      const sealedPayload = { artifacts: sealed, ...(data.acceptanceResults !== undefined ? { acceptanceResults: data.acceptanceResults } : {}), ...(data.verification !== undefined ? { verification: data.verification } : {}), ...(data.summary !== undefined ? { summary: data.summary } : {}), ...(data.handoff !== undefined ? { handoff: data.handoff } : {}), ...(handoffFile ? { handoffText: data.handoffText, handoffFile } : {}) };
       return this.#commit(ws, core => {
         const current = core.sessionOwner(sessionId);
         guard(current?.nodeId && current?.attemptId, 'session-scope', 'fleet_submit is only available inside an execution Node Session.');
@@ -652,7 +667,7 @@ export class FleetService {
       for (const ws of this.#core.listWorkspaces()) {
         for (const original of this.#core.listTickets(ws).map(t => projectTicket(t))) {
           if (!['running', 'stop-requested'].includes(original.status) && !original.gates.some(g => g.dispatch?.sessionId && !['finished', 'failed', 'stopped'].includes(g.dispatch.phase))) continue;
-          try { await this.#advanceTicket(ws, original.id); }
+          try { await this.#advanceTicket(ws, original.id); await this.#reportProgress(ws, original.id); }
           catch (error) { if (!['not-runnable', 'stale-attempt', 'stale-dispatch', 'not-running', 'not-reviewable', 'state-conflict'].includes(error.code)) throw error; await this.#refresh(); }
         }
       }
@@ -810,8 +825,9 @@ export class FleetService {
       if (ticket.status === 'stop-requested' || ticket.status === 'stopped') {
         let settled, observed;
         try {
-          const cancelled = await this.#adapter.cancel({ sessionId: gate.dispatch.sessionId });
-          observed = await this.#adapter.inspect({ sessionId: gate.dispatch.sessionId, requestId: gate.dispatch.messageId });
+          const subagent = gate.dispatch.detail?.subagent === true;
+          const cancelled = await this.#adapter.cancel({ sessionId: gate.dispatch.sessionId, subagent });
+          observed = await this.#adapter.inspect({ sessionId: gate.dispatch.sessionId, requestId: subagent ? gate.dispatch.requestId : gate.dispatch.messageId, ...(subagent ? { messageId: gate.dispatch.messageId } : {}) });
           settled = terminal.has(observed.status) || cancelled?.stopped === true;
         } catch { continue; }
         if (gate.humanOverride && ['completed', 'failed'].includes(observed.status)) { await this.#pollGate(ws, ticketId, gate); continue; }
@@ -844,7 +860,8 @@ export class FleetService {
     }
     ticket = this.#ticket(ws, ticketId);
     if (ticket.status !== 'running') return;
-    const activeCount = () => this.#core.listWorkspaces().flatMap(id => this.#core.listTickets(id).map(t => projectTicket(t))).filter(t => !t.execution?.legacy?.readOnly).reduce((count, t) => count + t.nodes.filter(n => n.status === 'running').length + t.gates.filter(g => g.dispatch && !['finished', 'failed', 'stopped'].includes(g.dispatch.phase)).length, 0);
+    // Only a running Ticket can dispatch, so a Ticket waiting for a stop confirmation never holds a slot.
+    const activeCount = () => this.#core.listWorkspaces().flatMap(id => this.#core.listTickets(id).filter(t => t.status === 'running' && !t.execution?.legacy?.readOnly).map(t => projectTicket(t))).reduce((count, t) => count + t.nodes.filter(n => n.status === 'running').length + t.gates.filter(g => g.dispatch && !['finished', 'failed', 'stopped'].includes(g.dispatch.phase)).length, 0);
     for (const gate of ticket.gates) {
       if (activeCount() >= this.#parallel) break;
       if (gate.status === 'pending' && gate.reviewer.kind === 'agent' && !gate.dispatch && this.#core.runtime(ws).gateReady(ticketId, gate.id)) {
@@ -871,7 +888,7 @@ export class FleetService {
     }
     const logicConditions = (ticket.plan.logicGates ?? []).filter(g => g.from === node.id).flatMap(g => g.routes.map(r => ({gateId:g.id, routeId:r.id, condition:r.condition})));
     const upstreamTickets = node.attempts.at(-1)?.upstreamTickets ?? [];
-    const upstream = ticket.nodes.filter(n => parentIds.has(n.id) && n.status === 'completed').map(n => ({ nodeId: n.id, result: n.attempts.at(-1)?.outputs, summary: n.attempts.at(-1)?.completion?.summary ?? null, handoff: n.attempts.at(-1)?.completion?.handoff ?? null, artifacts: n.attempts.at(-1)?.completion?.artifactRefs ?? [], handleFile: FleetStore.handleFileRelPath(ticket.id, n.id).replace(/\\/g, '/') }));
+    const upstream = ticket.nodes.filter(n => parentIds.has(n.id) && n.status === 'completed').map(n => ({ nodeId: n.id, result: n.attempts.at(-1)?.outputs, summary: n.attempts.at(-1)?.completion?.summary ?? null, handoff: n.attempts.at(-1)?.completion?.handoff ?? null, handoffFile: n.attempts.at(-1)?.completion?.handoffFile ?? null, artifacts: n.attempts.at(-1)?.completion?.artifactRefs ?? [], handleFile: FleetStore.handleFileRelPath(ticket.id, n.id).replace(/\\/g, '/') }));
     const rework = node.thread.filter(r => r.intent === 'retry').map(r => ({ time: r.time, actor: r.actor, reason: r.text }));
     return [
       'You are executing one Fleet node. Complete the assigned work and report concrete outputs, file paths and verification. Do not change Fleet configuration or approve your own gates.',
@@ -889,10 +906,11 @@ export class FleetService {
       ...(upstreamTickets.length ? [`Upstream Ticket deliverables: ${JSON.stringify(upstreamTickets)}`, 'Read the supplied sealed snapshot paths for the bound upstream Ticket IDs. Each version and hash identifies the input for this attempt.'] : []),
       ...(logicConditions.length ? [`Logic Gate inputs: ${JSON.stringify(logicConditions)}`, 'Submit the observed field values in fleet_submit.handoff at the indicated paths. Fleet evaluates each condition independently after this node completes.'] : []),
       `Upstream handoff: ${JSON.stringify(upstream)}`,
-      'Each upstream entry carries a handleFile (Workspace-relative path). Read it first: it lists the latest sealed artifact versions, hashes, snapshot paths, summary and handoff from the previous Agent. Build on those deliverables rather than redoing them.',
+      'Read each upstream handoffFile.path when present; it identifies the submitted handoff version. Artifact references identify sealed versions. For older work without a handoffFile, consult handleFile for the latest available record. Build on the upstream deliverables.',
       `Rework findings from returned Gates: ${JSON.stringify(rework)}`,
       ...node.thread.filter(r => r.actor.kind === 'human').map(r => `User ${r.intent}: ${r.text}`),
-      'When the work is done, call the fleet_submit tool to submit structured completion evidence: artifacts:[{path (Workspace-relative), deliverableIndex? (into the frozen deliverables), mediaType?}], acceptanceResults:[{criterion?, status:"passed"|"failed"|"unknown", evidence?}], verification:[{command, exitCode?, output?, source:"agent-report"}], summary?. Each submission seals a new artifact version; submit again after fixing findings. Evidence is self-reported (agent-report); it does not approve Gates or finish the Ticket.'
+      'Your handoff must cover: (1) this node purpose and goal, (2) what you actually did, (3) the result or achieved state, with locations for any deliverable, (4) the tests and checks you ran against the acceptance criteria and their outcomes, (5) how the next Agent takes over — where to find the work object (file path or web tab) and what it contains.',
+      'When the work is done, call the fleet_submit tool: handoffText (required, the five-point handoff described above), artifacts:[{path (Workspace-relative), deliverableIndex? (into the frozen deliverables), mediaType?}], acceptanceResults:[{criterion?, status:"passed"|"failed"|"unknown", evidence?}], verification:[{command, exitCode?, output?, source:"agent-report"}], summary?. Each submission seals a new artifact version; submit again after fixing findings. Evidence is self-reported (agent-report); it does not approve Gates or finish the Ticket.'
     ].join('\n\n');
   }
   /** P-75: a previous Session is reusable only while the Host can still resolve and read it. */
@@ -902,6 +920,178 @@ export class FleetService {
       const observed = await this.#adapter.inspect({ sessionId, requestId });
       return !(observed.status === 'unknown' && observed.error);
     } catch { return false; }
+  }
+  async #reusableChild(ticket, revision, dispatch, sessionId, route) {
+    const main = ticket.execution.mainSession, previous = dispatch?.detail?.modelSelection;
+    if (!dispatch?.detail?.subagent || !previous || !route || previous.provider !== route.provider || previous.model !== route.model || previous.reasoningEffort !== route.reasoningEffort || ticket.execution.currentConfigRevision !== revision || main?.configRevision !== revision || typeof this.#adapter.childBelongsTo !== 'function') return false;
+    try {
+      return await this.#adapter.childBelongsTo({ sessionId, parentSessionId: main.sessionId });
+    } catch { return false; }
+  }
+  // One Main Agent per frozen configuration; every Node and Gate Sub Agent hangs under it.
+  async #mainAgent(ws, ticketId) {
+    const ticket = this.#ticket(ws, ticketId), revision = ticket.execution.currentConfigRevision;
+    const existing = ticket.execution.mainSession;
+    if (existing?.configRevision === revision) return existing.sessionId;
+    const intent = ticket.execution.mainSessionIntent;
+    const pending = intent?.configRevision === revision;
+    const sessionId = pending ? intent.sessionId : `session-${randomUUID()}`;
+    if (!pending) {
+      const base = String(ticket.plan.title || readableTitle(ticket.plan.goal) || ticketId).trim().slice(0, 24);
+      await this.#commit(ws, c => c.runtime(ws).reserveMainSession(ticketId, { sessionId, configRevision: revision }));
+      let created;
+      try { created = await this.#adapter.create({ workspaceId: ws, sessionId, title: `${base} · 执行` }); }
+      catch (error) {
+        if (!await this.#adapter.recoverMainSession?.({ workspaceId: ws, sessionId })) throw error;
+        created = { sessionId };
+      }
+      guard(created?.sessionId === sessionId, 'main-session-uncertain', 'Host returned a different Main Agent identity; reconcile before retrying.');
+    } else {
+      guard(await this.#adapter.recoverMainSession?.({ workspaceId: ws, sessionId }), 'main-session-uncertain', 'The Host has not confirmed the reserved Main Agent in this Workspace.');
+    }
+    await this.#commit(ws, c => c.runtime(ws).setMainSession(ticketId, { sessionId, configRevision: revision }));
+    return sessionId;
+  }
+  // Progress briefs come from persisted state, never from a child's prose; near-simultaneous
+// changes collapse into one message and a failure never blocks execution.
+  /** Ticket-scoped capability admission for one execution Agent; planning Sessions have no scope. */
+  childSessionOwner(sessionId, header) {
+    if (header?.id !== sessionId || header.origin !== 'subagent') return null;
+    const owner = this.#core.sessionOwner(sessionId);
+    if (!owner) return null;
+    const execution = this.#core.readTicket(owner.workspaceId, owner.ticketId)?.execution;
+    const gate = execution?.gates?.[owner.gateId];
+    const state = owner.nodeId ? execution?.nodes?.[owner.nodeId]?.attempts.find(a => a.id === owner.attemptId)
+      : gate?.cycle === owner.cycle ? gate : gate?.history?.find(cycle => cycle.cycle === owner.cycle);
+    const main = execution?.mainSession;
+    return main && main.sessionId === header.parentSession && main.configRevision === state?.configRevision ? owner : null;
+  }
+  capabilityScope(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    const owner = this.#core.sessionOwner(sessionId);
+    if (!owner) {
+      for (const workspaceId of this.#core.listWorkspaces()) {
+        for (const ticket of this.#core.listTickets(workspaceId)) {
+          const execution = ticket.execution;
+          const main = [execution?.mainSession, execution?.mainSessionIntent].find(item => item?.sessionId === sessionId);
+          if (!main) continue;
+          const plan = execution.configurations?.[main.configRevision]?.plan;
+          if (!plan) return null;
+          const nodes = plan.nodes ?? [];
+          if (nodes.some(node => !Array.isArray(node.task?.plannedCapabilities))) return null;
+          const capabilities = nodes.flatMap(node => node.task.plannedCapabilities);
+          for (const gate of plan.gates ?? []) if (Array.isArray(gate.plannedCapabilities)) capabilities.push(...gate.plannedCapabilities);
+          return capabilityScopeOf(capabilities);
+        }
+      }
+      return null;
+    }
+    const ticket = this.#core.readTicket(owner.workspaceId, owner.ticketId);
+    if (!ticket) return null;
+    const execution = ticket.execution;
+    const state = owner.nodeId ? execution?.nodes?.[owner.nodeId]?.attempts?.find(a => a.id === owner.attemptId)
+      : execution?.gates?.[owner.gateId];
+    const revision = state?.configRevision;
+    const plan = execution?.configurations?.[revision]?.plan;
+    if (!plan) return null;
+    const capabilities = owner.nodeId
+      ? plan.nodes?.find(n => n.id === owner.nodeId)?.task?.plannedCapabilities
+      : (() => {
+        const gate = plan.gates?.find(g => g.id === owner.gateId);
+        const reviewer = gate?.reviewer?.nodeId ? plan.nodes?.find(n => n.id === gate.reviewer.nodeId) : null;
+        return gate?.plannedCapabilities ?? reviewer?.task?.plannedCapabilities;
+      })();
+    return capabilities === undefined ? null : capabilityScopeOf(capabilities);
+  }
+  /** P-80: relay an explicit user answer given in the Ticket's execution Chat. Only the Main Agent
+   * may call this, and the recorded decision stays a human decision with the original answer. */
+  #reviewToken(ticket, gateId) {
+    const gate = (ticket.snapshot?.gates ?? ticket.plan?.gates ?? []).find(g => g.id === gateId);
+    const from = new Set(gate?.from ?? []);
+    const versions = Object.entries(ticket.artifacts ?? ticket.execution?.artifacts ?? {})
+      .filter(([, a]) => from.has(a.nodeId))
+      .map(([artifactId, a]) => ({ artifactId, version: a.versions.at(-1)?.version ?? null, sha256: a.versions.at(-1)?.sha256 ?? null }))
+      .sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+    const execution = ticket.execution;
+    const gateState = execution?.gates?.[gateId];
+    const attempts = [...from].sort().map(nodeId => {
+      const attempt = execution?.nodes?.[nodeId]?.attempts?.at(-1);
+      return { nodeId, attemptId: attempt?.id ?? null, handoff: attempt?.completion?.handoffFile?.sha256 ?? null };
+    });
+    return digest(JSON.stringify({ ticketId: ticket.id, gateId, cycle: gateState?.cycle ?? null, configRevision: gateState?.configRevision ?? execution?.currentConfigRevision ?? null, attempts, versions })).slice(0, 32);
+  }
+  watchReviewQuestion(sessionId, token, controller) {
+    const wait = { sessionId, token, controller };
+    this.#reviewWaits.add(wait);
+    this.#invalidateReviewWaits();
+    return () => this.#reviewWaits.delete(wait);
+  }
+  #invalidateReviewWaits() {
+    if (!this.#reviewWaits.size) return;
+    const tickets = this.#core.listWorkspaces().flatMap(ws => this.#core.listTickets(ws));
+    for (const wait of this.#reviewWaits) {
+      const ticket = tickets.find(t => t.status === 'running' && t.execution?.mainSession?.sessionId === wait.sessionId);
+      const plan = ticket?.execution.configurations[ticket.execution.currentConfigRevision]?.plan;
+      const current = plan?.gates.some(gate => gate.reviewer.kind === 'human' && ticket.execution.gates[gate.id]?.status === 'pending'
+        && this.#core.runtime(ticket.workspaceId).gateReady(ticket.id, gate.id) && this.#reviewToken(ticket, gate.id) === wait.token);
+      if (current) continue;
+      this.#reviewWaits.delete(wait);
+      wait.controller.abort(new Error('This Fleet review is no longer pending for the displayed version. Read the current Ticket status.'));
+    }
+  }
+  relayGateDecision({ sessionId, ticketId, gateId, decision, note, userAnswer, reviewToken }) {
+    guard(typeof userAnswer === 'string' && userAnswer.trim(), 'invalid-input', 'Relay the user\'s own answer; do not decide on their behalf.');
+    guard(['passed', 'returned'].includes(decision), 'invalid-input', 'decision must be passed or returned.');
+    if (note !== undefined) guard(typeof note === 'string', 'invalid-input', 'note must be text.');
+    return this.#enqueue(async () => {
+      await this.#refresh();
+      const found = this.#core.listWorkspaces().find(ws => this.#core.listTickets(ws).some(t => t.id === ticketId && t.execution?.mainSession?.sessionId === sessionId));
+      guard(found !== undefined, 'session-scope', 'Only this Ticket\'s Main Agent may relay a human decision.');
+      const ticket = this.#core.readTicket(found, ticketId), definition = (ticket.plan?.gates ?? []).find(d => d.id === gateId), gate = ticket.execution.gates[gateId];
+      guard(gate && definition?.reviewer?.kind === 'human' && gate.status === 'pending', 'not-reviewable', 'Gate is not waiting for human review.');
+      const expected = this.#reviewToken(ticket, gateId);
+      guard(reviewToken === expected, 'stale-review', 'The reviewed version changed after the user answered; show the current version and ask again.');
+      const receipt = await this.#adapter.readHumanReviewAnswer?.({ sessionId, questionId: `fleet-review-${expected}` });
+      const choice = decision === 'passed' ? 'Approve' : 'Return for rework';
+      guard(receipt?.callId && receipt.answer === choice && userAnswer === receipt.answer && (note === undefined || note === receipt.feedback), 'answer-unverified', 'The Main Agent must relay the matching human choice from this review question.');
+      const evidence = { text: receipt.feedback ?? receipt.answer, userAnswer: receipt.answer, relayedBy: sessionId, questionCallId: receipt.callId };
+      return this.#commit(found, c => {
+        const current = c.readTicket(found, ticketId);
+        guard(current?.execution?.mainSession?.sessionId === sessionId && this.#reviewToken(current, gateId) === expected, 'stale-review', 'The reviewed version changed after the user answered; ask again.');
+        return c.human(found, `agent-relay:${sessionId}`).reviewGate(ticketId, gateId, decision, evidence);
+      });
+    });
+  }
+  async #reportProgress(ws, ticketId) {
+    if (!this.#subagents || typeof this.#adapter.promptMain !== 'function') return;
+    const ticket = this.#ticket(ws, ticketId), main = ticket.execution?.mainSession;
+    if (!main || main.configRevision !== ticket.execution.currentConfigRevision) return;
+    const key = `${ws}/${ticketId}`, previous = this.#progress.get(key);
+    const readyHuman = ticket.status === 'running' ? (ticket.snapshot?.gates ?? ticket.plan?.gates ?? []).filter(d => d.reviewer?.kind === 'human' && ticket.execution?.gates?.[d.id]?.status === 'pending' && this.#core.runtime(ws).gateReady(ticketId, d.id)).map(d => d.id) : [];
+    const asked = new Set(previous?.asked ?? []);
+    const current = { status: ticket.status, asked: [...asked], human: readyHuman, nodes: Object.fromEntries(Object.entries(ticket.execution.nodes ?? {}).map(([id, n]) => [id, n.status])), gates: Object.fromEntries(Object.entries(ticket.execution.gates ?? {}).map(([id, g]) => [id, g.status])) };
+    if (this.#reporting.has(key)) return;
+    this.#progress.set(key, current);
+    const lines = [];
+    for (const [id, status] of Object.entries(current.nodes)) if (previous && previous.nodes[id] !== status && status !== 'pending') lines.push(`node ${id}: ${status}`);
+    for (const [id, status] of Object.entries(current.gates)) if (previous && previous.gates[id] !== status && status !== 'pending') lines.push(`gate ${id}: ${status}`);
+    if (previous && current.status !== previous.status) lines.push(`ticket: ${current.status}`);
+    const reviews = readyHuman.map(id => ({ id, token: this.#reviewToken(ticket, id) })).filter(({ id, token }) => !asked.has(`${id}:${token}`));
+    for (const { id, token } of reviews) {
+      const gate = ticket.gates.find(item => item.id === id);
+      const sources = ticket.nodes.filter(node => gate?.from.includes(node.id)).map(node => {
+        const attempt = node.attempts.at(-1);
+        return { nodeId: node.id, summary: attempt?.completion?.summary, handoff: attempt?.completion?.handoffFile, artifacts: attempt?.completion?.artifactRefs };
+      });
+      lines.push(`gate ${id}: waiting for human review (reviewToken ${token}). Show the reviewed evidence ${JSON.stringify(sources)}. Call ask_user_question with question id fleet-review-${token} and exactly two single-select labels: Approve, Return for rework. An optional separate free-text question uses id fleet-review-${token}-feedback. Relay the selected label verbatim to fleet_gate_decision with this reviewToken and decision passed or returned respectively. Pass note only if it is the exact recorded feedback. A skipped or pending answer leaves the Gate open.`);
+    }
+    if (!lines.length) return;
+    this.#reporting.add(key);
+    try {
+      await this.#adapter.promptMain({ workspaceId: ws, sessionId: main.sessionId, text: `Fleet progress for Ticket ${ticketId} — ${lines.join('; ')}. Report this to the user in their language: what finished, what is running, and what needs them.` });
+      current.asked.push(...reviews.map(({ id, token }) => `${id}:${token}`));
+    } catch { /* Retain the pending review for the next reporting attempt. */ }
+    finally { this.#reporting.delete(key); }
   }
   async #startNode(ws, ticketId, nodeId) {
     const deliveredIds = this.#ticket(ws, ticketId).nodes.find(n => n.id === nodeId).thread.filter(r => r.actor.kind === 'human').map(r => r.id);
@@ -926,25 +1116,73 @@ export class FleetService {
     // P-75: rework/retry reuses this Node's previous Session by default (same conversation, new round),
     // unless a Gate declares reworkSession:"new" or the old Session is no longer usable.
     const newOnly = (t0.snapshot?.gates ?? []).some(g => (g.from ?? []).includes(nodeId) && g.rework?.reworkSession === 'new');
+    const priorChild = priorAttempt?.dispatch?.detail?.subagent === true;
     if (isGateRework && !newOnly && priorAttempt?.sessionId && priorAttempt.status !== 'running'
-      && await this.#sessionUsable(ws, priorAttempt.sessionId, priorAttempt.dispatch?.messageId ?? `fleet-${priorAttempt.id}`)) {
+      && (this.#subagents ? await this.#reusableChild(t0, priorAttempt.configRevision, priorAttempt.dispatch, priorAttempt.sessionId, claim.modelSelection ?? this.#adapter.defaultSelection?.() ?? null)
+        : await this.#sessionUsable(ws, priorAttempt.sessionId, priorAttempt.dispatch?.messageId ?? `fleet-${priorAttempt.id}`))) {
       const sessionId = priorAttempt.sessionId;
+      const reused = { ...detail, reusedSession: true, ...(priorChild ? { subagent: true, childId: sessionId, modelSelection: priorAttempt.dispatch.detail.modelSelection } : {}) };
       try {
+        if (priorChild) await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: t0.execution.mainSession.sessionId });
         await this.#commit(ws, c => {
           const worker = this.#worker(c, ws, ticketId, nodeId, attemptId); worker.attachSession(sessionId);
-          return worker.recordDispatch({ messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: { ...detail, reusedSession: true } });
+          return worker.recordDispatch({ messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: reused });
         });
         await this.#refresh();
         const reusedTicket = this.#ticket(ws, ticketId), reusedNode = reusedTicket.nodes.find(n => n.id === nodeId);
         if (reusedTicket.status !== 'running') { if (reusedTicket.status === 'stop-requested') await this.#stopNode(ws, ticketId, reusedNode, reusedNode.attempts.at(-1), true); return; }
-        await this.#adapter.submit({ workspaceId: ws, sessionId, requestId, prompt: this.#prompt(reusedTicket, reusedNode) });
-        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ messageId: requestId, phase: 'submitted', detail: { ...detail, reusedSession: true } }));
+        const receipt = await this.#adapter.submit({ workspaceId: ws, sessionId, requestId, ...(priorChild ? { subagent: true } : {}), prompt: this.#prompt(reusedTicket, reusedNode) });
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ requestId, messageId: priorChild ? receipt.messageId : requestId, phase: 'submitted', detail: priorChild ? { ...reused, initialMessageId: receipt.messageId } : reused }));
         return;
       } catch (error) {
         if (this.#fault) throw error;
-        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ messageId: requestId, phase: 'uncertain', detail: { ...detail, reusedSession: true, error: errorText(error) } }));
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ messageId: requestId, phase: 'uncertain', detail: { ...reused, error: errorText(error) } }));
         return;
       }
+    }
+    if (this.#subagents) {
+      const childId = randomUUID();
+      let main;
+      try {
+        main = await this.#mainAgent(ws, ticketId);
+        await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: main });
+      } catch (error) {
+        if (this.#fault) throw error;
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).interrupt(`Main Agent could not be prepared: ${errorText(error)}`));
+        return;
+      }
+      // Reserve and attach the child identity before dispatch: the child can submit evidence
+      // before startActivation resolves.
+      try {
+        await this.#commit(ws, c => {
+          const worker = this.#worker(c, ws, ticketId, nodeId, attemptId);
+          worker.attachSession(childId);
+          return worker.recordDispatch({ messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail });
+        });
+      } catch (error) {
+        if (this.#fault) throw error;
+        await this.#commit(ws, c => { const worker = this.#worker(c, ws, ticketId, nodeId, attemptId); worker.recordDispatch({ messageId: requestId, phase: 'uncertain', detail: { ...detail, error: errorText(error) } }); return worker.interrupt(`Sub Agent claim outcome is uncertain: ${errorText(error)}`); });
+        return;
+      }
+      await this.#refresh();
+      const claimed = this.#ticket(ws, ticketId), claimedNode = claimed.nodes.find(n => n.id === nodeId);
+      if (claimed.status !== 'running') { if (claimed.status === 'stop-requested') await this.#stopNode(ws, ticketId, claimedNode, claimedNode.attempts.at(-1), true); return; }
+      let route;
+      try {
+        route = claim.modelSelection ?? this.#adapter.defaultSelection?.() ?? null;
+        guard(typeof route?.provider === 'string' && route.provider && typeof route.model === 'string' && route.model, 'unsupported-profile', 'No explicit model route is available for this Sub Agent.');
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ sessionId: childId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: { ...detail, modelSelection: route, childId, subagent: true } }));
+        const spawned = await this.#adapter.spawnChild({
+          workspaceId: ws, parentSessionId: main, childId, label: `${who}（${nodeId}）`.slice(0, 80), prompt: this.#prompt(claimed, claimedNode),
+          ...(route ? { agentOptions: route } : {}),
+        });
+        guard(spawned?.sessionId === childId && typeof spawned.messageId === 'string' && spawned.messageId.trim(), 'dispatch-uncertain', 'Host returned an unexpected child identity or no accepted message; reconcile before retrying.');
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ sessionId: childId, requestId, messageId: spawned.messageId, phase: 'submitted', detail: { ...detail, modelSelection: route, childId, subagent: true, initialMessageId: spawned.messageId } }));
+      } catch (error) {
+        if (this.#fault) throw error;
+        await this.#commit(ws, c => this.#worker(c, ws, ticketId, nodeId, attemptId).recordDispatch({ sessionId: childId, messageId: requestId, phase: 'uncertain', detail: { ...detail, ...(route ? { modelSelection: route } : {}), childId, subagent: true, error: errorText(error) }, claimedAt: new Date().toISOString() }));
+      }
+      return;
     }
     let sessionId;
     try {
@@ -979,13 +1217,13 @@ export class FleetService {
     // A recorded intent is inspected, never blindly resent after a crash/timeout.
     if (pendingMessages.length && !['submit-intent', 'uncertain'].includes(attempt.dispatch?.phase)) {
       const last = pendingMessages.at(-1), requestId = `fleet-thread-${last.id}`;
-      const detail = { deliveredIds: [...deliveredIds, ...pendingMessages.map(r => r.id)] };
+      const detail = { ...attempt.dispatch?.detail, deliveredIds: [...deliveredIds, ...pendingMessages.map(r => r.id)] };
       await this.#commit(ws, c => this.#worker(c, ws, ticketId, node.id, attempt.id).recordDispatch({ messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail }, attempt.dispatch?.requestId));
       try {
-        await this.#adapter.message({ workspaceId: ws, sessionId: attempt.sessionId, requestId, text: `${pendingMessages.map(r => r.text).join('\n\n')}\nCurrent node task: ${JSON.stringify(node.task)}` });
+        const receipt = await this.#adapter.message({ workspaceId: ws, sessionId: attempt.sessionId, requestId, subagent: detail.subagent === true, text: `${pendingMessages.map(r => r.text).join('\n\n')}\nCurrent node task: ${JSON.stringify(node.task)}` });
         await this.#commit(ws, c => {
           const worker = this.#worker(c, ws, ticketId, node.id, attempt.id);
-          return worker.recordDispatch({ messageId: requestId, phase: 'submitted', detail });
+          return worker.recordDispatch({ requestId, messageId: detail.subagent ? receipt.messageId : requestId, phase: 'submitted', detail });
         });
       } catch (error) {
         if (this.#fault) throw error;
@@ -993,14 +1231,18 @@ export class FleetService {
       }
       return;
     }
-    const requestId = attempt.dispatch?.messageId;
+    const requestId = attempt.dispatch?.requestId ?? attempt.dispatch?.messageId;
     if (!requestId) {
       await this.#commit(ws, c => this.#worker(c, ws, ticketId, node.id, attempt.id).interrupt('Execution has no durable submission ID.')); return;
     }
     let result;
     try {
-      await this.#adapter.recover?.({ workspaceId: ws, sessionId: attempt.sessionId });
-      result = await this.#adapter.inspect({ sessionId: attempt.sessionId, requestId, includeFollowups: true, progressAnchor: `fleet-${attempt.id}` });
+      if (attempt.dispatch?.detail?.subagent) {
+        // A Sub Agent reattaches through its live Main Agent; resolving the child directly is unsupported.
+        const main = this.#ticket(ws, ticketId).execution?.mainSession?.sessionId;
+        if (main) await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: main });
+      } else await this.#adapter.recover?.({ workspaceId: ws, sessionId: attempt.sessionId });
+      result = await this.#adapter.inspect({ sessionId: attempt.sessionId, requestId: attempt.dispatch?.requestId ?? requestId, ...(attempt.dispatch?.detail?.subagent ? { messageId: attempt.dispatch.messageId, progressMessageId: attempt.dispatch.detail.initialMessageId ?? attempt.dispatch.messageId } : {}), includeFollowups: true, progressAnchor: `fleet-${attempt.id}` });
     }
     catch (error) { this.#lastError = { at: new Date().toISOString(), ticketId, nodeId: node.id, message: errorText(error) }; return; } // A read failure does not fabricate terminal state.
     if (result.progress?.length) {
@@ -1024,24 +1266,38 @@ export class FleetService {
       guard(c.readTicket(ws, ticketId).execution.legacy?.readOnly || current.thread.filter(r => r.actor?.kind === 'human').every(r => (latest.dispatch?.detail?.deliveredIds ?? []).includes(r.id)), 'stale-dispatch', 'New discussion must be delivered before completing.');
       const worker = this.#worker(c, ws, ticketId, node.id, attempt.id);
       if (result.status === 'completed') {
-        if (result.output === undefined) return worker.interrupt('Host completion had no output evidence.');
-        return worker.complete(result.output);
+        return this.#completeNode(c, ws, ticketId, latest, worker, result.output);
       }
       if (result.status === 'failed') return worker.fail(result.error ?? 'Host execution failed.');
       return worker.interrupt(result.error ?? 'Session stopped outside Fleet; review and retry.');
     });
   }
+  #completeNode(core, ws, ticketId, attempt, worker, output) {
+    if (output === undefined) return worker.interrupt('Host completion had no output evidence.');
+    const frozen = core.readTicket(ws, ticketId).execution.configurations[attempt.configRevision];
+    if (attempt.dispatch?.detail?.subagent && frozen?.handoffContract === 1 && !attempt.completion?.handoffFile) {
+      return worker.interrupt('The Sub Agent ended without submitting its required handoff file.');
+    }
+    return worker.complete(output);
+  }
   async #stopNode(ws, ticketId, node, attempt, ownerFinished = false) {
     if (!ownerFinished && ['created', 'submit-intent'].includes(attempt.dispatch?.phase) && ownerAlive(attempt.dispatch?.owner)) return;
     if (!attempt.sessionId) { await this.#commit(ws, c => { const worker = this.#worker(c, ws, ticketId, node.id, attempt.id); if (attempt.dispatch) worker.recordDispatch({ ...attempt.dispatch, phase: 'uncertain' }); return worker.confirmStopped(); }); return; }
     let result, cancelled;
-    try { cancelled = await this.#adapter.cancel({ sessionId: attempt.sessionId }); result = await this.#adapter.inspect({ sessionId: attempt.sessionId, requestId: attempt.dispatch?.messageId, includeFollowups: true, progressAnchor: `fleet-${attempt.id}` }); }
+    try {
+      const subagent = attempt.dispatch?.detail?.subagent === true;
+      cancelled = await this.#adapter.cancel({ sessionId: attempt.sessionId, subagent });
+      result = await this.#adapter.inspect({ sessionId: attempt.sessionId, requestId: subagent ? attempt.dispatch?.requestId : attempt.dispatch?.messageId, ...(subagent ? { messageId: attempt.dispatch?.messageId } : {}), includeFollowups: true, progressAnchor: `fleet-${attempt.id}` });
+    }
     catch { return; }
     if (!terminal.has(result.status) && !cancelled?.stopped) return;
     await this.#commit(ws, c => {
       const worker = this.#worker(c, ws, ticketId, node.id, attempt.id);
       if (result.progress?.length) worker.recordProgress(result.progress);
-      if (result.status === 'completed' && result.output !== undefined) return worker.complete(result.output);
+      if (result.status === 'completed' && result.output !== undefined) {
+        const latest = c.readTicket(ws, ticketId).execution.nodes[node.id].attempts.at(-1);
+        return this.#completeNode(c, ws, ticketId, latest, worker, result.output);
+      }
       if (result.status === 'failed') return worker.fail(result.error ?? 'Host execution failed after stop request.');
       return worker.confirmStopped();
     });
@@ -1071,12 +1327,21 @@ export class FleetService {
     const priorReview = priorCycle?.dispatch ?? null;
     const reuseReview = priorCycle?.reason?.includes('pre-approved rework') && frozenGate.reviewSession !== 'new' && priorReview?.sessionId
       && priorReview.detail?.reviewerNodeId === gate.reviewer.nodeId
-      && await this.#sessionUsable(ws, priorReview.sessionId, priorReview.messageId);
-    let sessionId;
+      && (this.#subagents ? await this.#reusableChild(ticket, priorCycle.configRevision, priorReview, priorReview.sessionId, modelSelection ?? this.#adapter.defaultSelection?.() ?? null)
+        : await this.#sessionUsable(ws, priorReview.sessionId, priorReview.messageId));
+    const reusedChild = reuseReview && priorReview.detail?.subagent === true;
+    const reviewDetail = reusedChild ? { ...detail, reusedSession: true, subagent: true, modelSelection: priorReview.detail.modelSelection } : detail;
+    let sessionId, mainAgent, gateRoute;
     try {
       if (reuseReview) {
         sessionId = priorReview.sessionId;
-        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: { ...detail, reusedSession: true } }, requestId));
+        if (reusedChild) await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: ticket.execution.mainSession.sessionId });
+        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: { ...reviewDetail, reusedSession: true } }, requestId));
+      } else if (this.#subagents) {
+        mainAgent = await this.#mainAgent(ws, ticketId);
+        await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: mainAgent });
+        sessionId = randomUUID();
+        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail }, requestId));
       } else {
         ({ sessionId } = await this.#adapter.create({ workspaceId: ws, profile: agent.profile, requestId, title: gTitle, ...(modelSelection ? { modelSelection } : {}) }));
         await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail }, requestId));
@@ -1097,7 +1362,7 @@ export class FleetService {
       const versions = Object.entries(ticket.artifacts ?? {}).filter(([, a]) => reviewIds.has(a.nodeId)).map(([artifactId, a]) => { const lv = a.versions.at(-1); return { artifactId, nodeId: a.nodeId, sourcePath: a.sourcePath, version: lv.version, sha256: lv.sha256, snapshotPath: lv.snapshotPath }; });
       const deliveries = reviewSources.map(n => {
         const attempt = n.attempts.at(-1);
-        return { node: n.id, output: attempt?.outputs, summary: attempt?.completion?.summary, handoff: attempt?.completion?.handoff };
+        return { node: n.id, output: attempt?.outputs, summary: attempt?.completion?.summary, handoff: attempt?.completion?.handoff, handoffFile: attempt?.completion?.handoffFile };
       });
       const prompt = [
         'Review the upstream Fleet delivery against the acceptance criteria. Do not approve by default. Respond with a JSON object {"decision":"passed"|"returned","evidence":"concrete review findings","findings":[{"id":"f1","severity":"low|medium|high|blocker","description":"..."}],"artifactRefs":[{"artifactId":"...","version":1,"sha256":"..."}]}. findings and artifactRefs are optional; omit artifactRefs to auto-bind the latest versions listed below.',
@@ -1113,18 +1378,30 @@ export class FleetService {
         `Artifact versions under review (artifactId/version/sha256/snapshotPath): ${JSON.stringify(versions)}`,
         `Deliveries: ${JSON.stringify(deliveries)}`
       ].join('\n\n');
-      await this.#adapter.submit({ workspaceId: ws, sessionId, requestId, prompt });
-      await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submitted', detail }, requestId));
+      if (this.#subagents && !reuseReview) {
+        const route = gateRoute = modelSelection ?? this.#adapter.defaultSelection?.() ?? null;
+        guard(typeof route?.provider === 'string' && route.provider && typeof route.model === 'string' && route.model, 'unsupported-profile', 'No explicit model route is available for this reviewer.');
+        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, messageId: requestId, phase: 'submit-intent', owner: this.#owner, detail: { ...detail, modelSelection: route, subagent: true } }, requestId));
+        const spawned = await this.#adapter.spawnChild({ workspaceId: ws, parentSessionId: mainAgent, childId: sessionId, label: `审核 ${gate.id}（${gate.reviewer.nodeId}）`.slice(0, 80), prompt, ...(route ? { agentOptions: route } : {}) });
+        guard(spawned?.sessionId === sessionId && typeof spawned.messageId === 'string' && spawned.messageId.trim(), 'dispatch-uncertain', 'Host returned an unexpected reviewer identity or no accepted message; reconcile before retrying.');
+        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, requestId, messageId: spawned.messageId, phase: 'submitted', detail: { ...detail, modelSelection: route, subagent: true } }, requestId));
+      } else {
+        const receipt = await this.#adapter.submit({ workspaceId: ws, sessionId, requestId, prompt, ...(reusedChild ? { subagent: true } : {}) });
+        await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { sessionId, requestId, messageId: reusedChild ? receipt.messageId : requestId, phase: 'submitted', detail: reviewDetail }, requestId));
+      }
     } catch (error) {
       if (this.#fault) throw error;
-      await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { ...(sessionId ? { sessionId } : {}), messageId: requestId, phase: sessionId ? 'uncertain' : 'failed', detail: { ...detail, uncertain: true }, error: errorText(error) }, requestId));
+      await this.#commit(ws, c => c.runtime(ws).recordGateDispatch(ticketId, gate.id, { ...(sessionId ? { sessionId } : {}), messageId: requestId, phase: sessionId ? 'uncertain' : 'failed', detail: { ...reviewDetail, ...(gateRoute ? { modelSelection: gateRoute, subagent: true } : {}), uncertain: true }, error: errorText(error) }, requestId));
     }
   }
   async #pollGate(ws, ticketId, gate) {
     let result;
     try {
-      await this.#adapter.recover?.({ workspaceId: ws, sessionId: gate.dispatch.sessionId });
-      result = await this.#adapter.inspect({ sessionId: gate.dispatch.sessionId, requestId: gate.dispatch.messageId });
+      if (gate.dispatch.detail?.subagent) {
+        const main = this.#ticket(ws, ticketId).execution?.mainSession?.sessionId;
+        if (main) await this.#adapter.ensureSession?.({ workspaceId: ws, sessionId: main });
+      } else await this.#adapter.recover?.({ workspaceId: ws, sessionId: gate.dispatch.sessionId });
+      result = await this.#adapter.inspect({ sessionId: gate.dispatch.sessionId, requestId: gate.dispatch.detail?.subagent ? gate.dispatch.requestId : gate.dispatch.messageId, ...(gate.dispatch.detail?.subagent ? { messageId: gate.dispatch.messageId } : {}) });
     }
     catch { return; }
     if (!terminal.has(result.status)) return;

@@ -1,7 +1,10 @@
-Third-party attributions retained from earlier Fleet versions.
-The current client build uses Fleet source and integrates with the DSH host.
-
+Pinned compatibility baseline: @deepseek-ai/dsh-client-ui-workspace@0.2.1-rc.5
+DSH build: d4db512a969fccf0c5cc7ec8fe38e9c1d27af916
+Source: installed development Host's served /plugins/ module, isolated from the batch; batch source-map directive omitted.
+SHA256: e29ea5f0a5358789bdeb06c37a9b17417652711de25bc22100259a1ad2e3844e
 Source repository: https://github.com/deepseek-ai/deepseek-harness/tree/main/packages/client/ui-workspace
+The original baseline stays unchanged. scripts/build-client.mjs adds one Workspace child Slot declaration and one rendering occurrence, then composes it with the Fleet plugin.
+The generated bundle retains the original framework imports and Workspace browser behavior. Fleet-specific source imports React only.
 
 @deepseek-ai/dsh-client-ui-workspace — MIT License
 
@@ -25,7 +28,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-clsx@2.1.1 — MIT License
+Bundled clsx@2.1.1 — MIT License
 Source and license: https://raw.githubusercontent.com/lukeed/clsx/v2.1.1/license
 
 Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com)

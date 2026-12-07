@@ -47,7 +47,7 @@ test('Ticket list filters include every canonical status in order', () => {
   const filter = all(page).find(element => element.type === 'select' && element.props['aria-label'] === 'Ticket status');
   assert.ok(filter);
   const values = React.Children.toArray(filter.props.children).map(option => option.props.value);
-  assert.deepEqual(values, ['all', ...TICKET_STATUSES]);
+  assert.deepEqual(values, ['all', ...TICKET_STATUSES, 'scheduled']);
 });
 
 test('Workspace review queue follows the Ticket lifecycle even with a completed source and pending gate', () => {
@@ -165,4 +165,52 @@ test('rendering does not mutate input tickets', () => {
   html(views.renderDashboard(options(ts)));
   html(views.renderDashboard(options(ts, { page: 'ticket', ticketId: 'm1' })));
   assert.deepEqual(ts, before);
+});
+
+test('scheduled is a derived display state: an active series marks a draft as scheduled, ended/orphaned source stays a draft', () => {
+  const series = (status, id = 's1') => ({
+    id, name: 'Daily check', status, sourceTicketId: 's1-ticket', revision: 1,
+    timing: { kind: 'daily', daily: { time: '09:00' }, time_zone: 'Asia/Shanghai' },
+    host: { scheduledAt: '2026-11-29T01:00:00.000Z', timing: { kind: 'daily', daily: { time: '09:00' }, timeZone: 'Asia/Shanghai' } },
+    occurrences: []
+  });
+  const base = options([ticket('s1-ticket', { status: 'draft', plan: plan([]) })], { page: 'overview' });
+  const withSeries = status => ({ ...base, data: { ...base.data, series: { available: true, items: [series(status)] } } });
+  const markup = html(views.renderDashboard(withSeries('active')));
+  assert.match(markup, /已排期/);
+  assert.match(markup, /data-fleet-scheduled="s1"/);
+  assert.match(markup, /2026年11月29日|Nov 29, 2026/);
+  const paused = html(views.renderDashboard(withSeries('paused')));
+  assert.match(paused, /排期已暂停/);
+  const ended = html(views.renderDashboard(withSeries('ended')));
+  assert.doesNotMatch(ended, /data-fleet-scheduled/);
+  const orphaned = html(views.renderDashboard(withSeries('orphaned')));
+  assert.doesNotMatch(orphaned, /data-fleet-scheduled/);
+  // A real lifecycle status always wins over the derived label.
+  const running = html(views.renderDashboard({ ...withSeries('active'), data: { ...withSeries('active').data, tickets: [ticket('s1-ticket', { status: 'running', plan: plan([]) })] } }));
+  assert.doesNotMatch(running, /data-fleet-scheduled/);
+});
+
+test('root overview groups scheduled drafts separately from plain drafts', () => {
+  const project = { workspaceId: 'w', title: 'Workspace', state: 'ok', series: [{ id: 's1', name: 'Daily', status: 'active', sourceTicketId: 'sched', revision: 1, timing: { kind: 'daily', daily: { time: '09:00' }, time_zone: 'Asia/Shanghai' }, host: { scheduledAt: '2026-11-29T01:00:00.000Z' }, occurrences: [] }], tickets: [
+    { id: 'sched', status: 'draft', nodes: [], gates: [] },
+    { id: 'plain', status: 'draft', nodes: [], gates: [] }
+  ] };
+  const markup = html(views.renderRootOverview({ language: 'zh', projects: [project], series: project.series, mode: { ready: true, enabledWorkspaceIds: [] }, ui: { tab: 'attention' }, setUI: noop, refresh: noop, returnToConversation: noop, setLanguagePreference: noop }));
+  assert.match(markup, /已排期/);
+  assert.match(markup, /data-fleet-root-ticket="sched"/);
+  assert.match(markup, /data-fleet-root-ticket="plain"/);
+});
+
+test('workspace crumb root is a button that returns to the Fleet overview', () => {
+  let calls = 0;
+  const page = views.renderDashboard({ ...options([], { page: 'overview' }), toControl: () => { calls += 1; } });
+  const root = all(page).find(element => element.type === 'button' && element.props['data-fleet-crumb-root'] !== undefined);
+  assert.ok(root, 'crumb root must be a button');
+  assert.equal(root.props['aria-label'], 'oh-my-dsh-fleet，回到 Fleet 总览');
+  root.props.onClick();
+  assert.equal(calls, 1);
+  // The side pane and session tab keep a plain crumb: their chrome owns navigation.
+  const side = views.renderDashboard({ ...options([], { page: 'overview' }), surface: 'side-pane', toControl: () => { throw new Error('side pane must not navigate'); } });
+  assert.equal(all(side).filter(element => element.props['data-fleet-crumb-root'] !== undefined).length, 0);
 });

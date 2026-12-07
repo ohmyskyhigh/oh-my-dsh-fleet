@@ -14,11 +14,11 @@ oh-my-dsh-fleet 是 DeepSeek Harness（DSH）的多 Agent 工作流插件。一�
 
 | 插件 | DeepSeek Harness | 确认版本 |
 | --- | --- | --- |
-| `oh-my-dsh-fleet@0.12.5` | **`0.2.2-rc.5`** | CLI 执行 `dsh --version`。桌面端使用应用自带的 Harness。 |
+| `oh-my-dsh-fleet@0.16.7` | **`0.2.2-rc.5`** | CLI 执行 `dsh --version`。桌面端使用应用自带的 Harness。 |
 
 | 安装渠道 | 桌面端「插件 → 添加插件」 | CLI（将 `web` 换成你的 Profile） |
 | --- | --- | --- |
-| **GitHub Release** | 下载 [`oh-my-dsh-fleet-0.12.5.tgz`](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/download/v0.12.5/oh-my-dsh-fleet-0.12.5.tgz)，输入压缩包的绝对路径。 | `dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.12.5.tgz" --ignore-scripts` |
+| **GitHub Release** | 下载 [`oh-my-dsh-fleet-0.16.7.tgz`](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/download/v0.16.7/oh-my-dsh-fleet-0.16.7.tgz)，输入压缩包的绝对路径。 | `dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.16.7.tgz" --ignore-scripts` |
 | **GitHub 仓库** | 粘贴 `https://github.com/ohmyskyhigh/oh-my-dsh-fleet`，从默认分支安装。 | `dsh plugin --profile web add github:ohmyskyhigh/oh-my-dsh-fleet --ignore-scripts` |
 | **[npm](https://www.npmjs.com/package/oh-my-dsh-fleet/v/0.12.5)** | 输入 `oh-my-dsh-fleet@0.12.5`。 | `dsh plugin --profile web add --save-exact oh-my-dsh-fleet@0.12.5` |
 
@@ -30,7 +30,7 @@ oh-my-dsh-fleet 是 DeepSeek Harness（DSH）的多 Agent 工作流插件。一�
 
 ```sh
 dsh plugin --profile web remove @dsh-fleet/shell
-dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.12.5.tgz" --ignore-scripts
+dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.16.7.tgz" --ignore-scripts
 ```
 
 使用原来的 Workspace 文件夹与 Fleet 数据位置。已有 Ticket、模板、计划和 `/fleet` 命令继续使用。 [旧版 0.9.8 下载](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/tag/v0.9.8)
@@ -43,7 +43,7 @@ dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.12.5.tgz" --ignore-scri
 | --- | --- |
 | **一个 Workspace，一套运营体系**<br>在 Workspace 的 **Tickets** 列表查看多张 Ticket。等人工审批的 Ticket 可以留在原地，其他满足依赖、且有可用执行额度的任务继续推进。 | ![文档工作区中并列的待审核、失败、进行中及草稿 Ticket](.github/assets/fleet-workspace-tickets.png) |
 | **同一张 Ticket，从 SOP 到交付**<br>在 Ticket 详情查看依赖、运行轮次和可验收的产出。提交的文件留有版本，最终交付区域可以核对文件和相关记录。 | ![已交付 Ticket 的交付物和版本记录](.github/assets/fleet-delivery-evidence.png) |
-| **独立会话，按节点选模型**<br>每个执行轮次使用独立 DSH 会话，通过摘要和产物交接，并可使用 Workspace 共享文件。可给执行节点和 Agent 审核关卡分别选择模型与可用推理强度。 | ![两个节点的模型配置及原生会话入口](.github/assets/fleet-multi-model-sessions.png) |
+| **原生执行树与独立模型**<br>每张 Ticket 由 Main Agent 汇报进度，工作节点与 Agent 审核以原生 Sub Agent 执行，可各自设置模型与推理强度。节点完成时提交五点交接。 | ![两个节点的模型配置及原生会话入口](.github/assets/fleet-multi-model-sessions.png) |
 | **每一步可观测**<br>点开节点，查看任务摘要、阶段目标、预期交付物，以及计划使用的 Skills、Tools 和插件。通过执行轮次打开原生会话，可以追查实际执行。 | ![节点详情中的阶段计划、交付物和计划使用](.github/assets/fleet-node-detail.png) |
 | **退回、返工与复审**<br>审核退回后，下游等待。启用返工策略时，指定节点收到意见并开启新轮次，新版本提交后可重新审核。Agent 自动返工遵循配置的轮数上限。 | ![审核退回后进入第二轮执行并提交新版复审](.github/assets/fleet-rework-cycle.png) |
 

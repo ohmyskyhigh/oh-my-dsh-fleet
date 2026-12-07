@@ -1,6 +1,9 @@
 # Add Fleet panels without replacing the native Workspace / Chat provider.
+# Execution tree (P-80): one Main Agent per running Ticket, every Node and Agent Gate as its Sub Agent.
 - insert:
     - id: dsh-fleet-shell
       name: './index.js'
     - id: dsh-fleet-runtime
       name: './runtime.js'
+      config:
+        subagentTopology: true

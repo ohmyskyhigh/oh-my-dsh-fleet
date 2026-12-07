@@ -106,7 +106,7 @@ async function fixture(t) {
     const file = path.join(workspace, sourcePath);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, text);
-    const result = await service.submitEvidence({ sessionId: attempt.sessionId, payload: {
+    const result = await service.submitEvidence({ sessionId: attempt.sessionId, payload: { handoffText: 'Verified: work done as planned.',
       summary: `Evidence from ${id}/${nodeId}`,
       artifacts: [{ path: sourcePath, deliverableIndex: index, mediaType: 'application/json' }]
     } });
@@ -144,7 +144,7 @@ async function fixture(t) {
   return {
     workspace, calls, save, human, read, running, submitFile, settle, prompt,
     health: () => service.health,
-    submitHandoff: (sessionId, handoff) => service.submitEvidence({ sessionId, payload: { handoff } }),
+    submitHandoff: (sessionId, handoff) => service.submitEvidence({ sessionId, payload: { handoffText: 'Goal, work, result, checks and handover recorded.', handoff } }),
     async reopen() { await service.close(); services.delete(service); await open(); },
     async tick(times = 1) { for (let i = 0; i < times; i++) await service.tick(); },
     async dashboard(id) { return (await request('/api/fleet/view', { query: { ticketId: id } })).selectedTicket; },

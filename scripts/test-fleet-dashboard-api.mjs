@@ -562,6 +562,7 @@ let runtime;
 async function runtimeModule() {
   if (runtime) return runtime;
   const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
+    if (specifier === '@deepseek-ai/dsh-scope') return { url: 'data:text/javascript,export const scopeParentOf = () => undefined;', shortCircuit: true };
     if (specifier === '@deepseek-ai/dsh-tools') return { url: 'data:text/javascript,export const defineTool = value => value;', shortCircuit: true };
     if (specifier === '@deepseek-ai/dsh-llm') return { url: 'data:text/javascript,export const createUserMessage = text => ({ role: "user", content: [{ type: "text", text }] });', shortCircuit: true };
     return nextResolve(specifier, context);
@@ -597,7 +598,7 @@ test('Runtime injects connection, shares one service with native Chat, and close
   assert.equal(listed.kind, 'success');
   const fetched = await h.routes.get('/api/fleet/view').fetch(new Request('http://fleet.fixture/api/fleet/view?workspaceId=alpha&ticketId=ticket'));
   assert.equal((await fetched.json()).selectedTicket.goal, 'Deliver alpha'); assert.equal(opens.length, 1);
-  assert.equal(h.tools.size, 10); assert.ok(h.tools.has('fleet_schedule')); assert.ok(h.tools.has('fleet_stop')); assert.ok(h.tools.has('fleet_retry')); assert.ok(h.tools.has('fleet_admin'));
+  assert.equal(h.tools.size, 11); assert.ok(h.tools.has('fleet_schedule')); assert.ok(h.tools.has('fleet_stop')); assert.ok(h.tools.has('fleet_retry')); assert.ok(h.tools.has('fleet_admin'));
   assert.equal(h.commands.size, 1, 'only the canonical /fleet command remains after alias retirement');
   await h.dispose();
   assert.equal(h.routes.size, 0); assert.equal(h.tools.size, 0); assert.equal(h.commands.size, 0);
@@ -636,12 +637,16 @@ test('Runtime GET never opens an unconfigured service or retries failed eager in
   t.after(() => { FleetService.open = originalOpen; });
   for (const rootPath of ['', f.rootPath]) {
     const h = runtimeContext(f.locations); f.disposers.push(h.dispose);
+    const hooks = new Map();
+    h.ctx.on = (event, listener) => { hooks.set(event, listener); return () => hooks.delete(event); };
     mod.apply(h.ctx, { rootPath });
     for (let i = 0; i < 2; i++) {
       const response = await h.routes.get('/api/fleet/view').fetch(new Request('http://fleet.fixture/api/fleet/view?workspaceId=alpha'));
       assert.equal(response.status, 503);
       assert.equal((await response.json()).error.code, 'fleet/service-unavailable');
     }
+    const allow = { kind: 'allow' };
+    assert.equal(await hooks.get('tools/pre-execute')({ agent: { id: 'ordinary-chat' }, name: 'read' }, async () => allow), allow);
     assert.equal(opens, rootPath ? 1 : 0);
     assert.equal(f.host.calls.length, 0);
     await h.dispose();

@@ -6,7 +6,7 @@ Fleet uses DeepSeek Harness (DSH) workspaces and native sessions. Enable the plu
 
 1. Send `/fleet new YOUR_REQUEST` and let the planning agent prepare a draft. Include the expected files and how you will check them. Open the Fleet tab to review the draft, dependencies, node assignments, and approval gates.
 2. Start the Ticket from Fleet, or send `/fleet start TICKET`. Starting freezes the plan for the run. Independent nodes can run concurrently within the scheduler's available slots. Review the status from the workspace Dashboard or use `/fleet list` and `/fleet show TICKET`.
-3. Open the node's native conversation from its details, or use `/fleet thread TICKET NODE`. Each attempt has its own session and can work with files from the shared workspace. The node view shows its stage plan, expected outcomes, model, and planned tools, skills, and plugins.
+3. Open the node's native conversation from its details, or use `/fleet thread TICKET NODE`. A Ticket's execution chat contains the Main Agent and native Sub Agents for work nodes and Agent reviews. Sub Agents work with files from the shared workspace. The node view shows its stage plan, expected outcomes, model, and planned tools, skills, and plugins.
 
 ## Coordinate Tickets and route work
 
@@ -18,7 +18,7 @@ Fleet uses DeepSeek Harness (DSH) workspaces and native sessions. Enable the plu
 ## Review and collect the files
 
 - A human gate waits for a decision from the Ticket. Open the materials, inspect their version, then approve or return them with reasons. An agent gate checks the configured inputs and checklist in its own session. Downstream nodes wait for their gates and dependencies.
-- For a gate configured with rework, a return can rerun specified upstream nodes with the findings. Agent returns are subject to the configured rework budget. You can use `/fleet retry TICKET NODE reason` for a manual retry.
+- Every human return reruns the designated upstream nodes with the feedback, without a round limit. An Agent Gate defaults to three auto-rework rounds. For an Agent Gate, set `rework.maxRounds: 0` to disable auto rework. Rework reuses the original Sub Agent by default and produces a new Attempt. Use `/fleet retry TICKET NODE reason` for a manual retry.
 - Open the deliverables in the Ticket or send `/fleet deliverables TICKET` to see their current versions and review status. Fleet checks the plan's completion and delivery conditions before settling the Ticket. An explicit delivery override is available to the operator and records a reason.
 
 ## Schedule or recover work

@@ -14,11 +14,11 @@ oh-my-dsh-fleet is a multi-agent workflow plugin for DeepSeek Harness (DSH). Run
 
 | Plugin | DeepSeek Harness | Check the host version |
 | --- | --- | --- |
-| `oh-my-dsh-fleet@0.12.5` | **`0.2.2-rc.5`** | Run `dsh --version` for the CLI. Desktop uses its bundled Harness. |
+| `oh-my-dsh-fleet@0.16.7` | **`0.2.2-rc.5`** | Run `dsh --version` for the CLI. Desktop uses its bundled Harness. |
 
 | Source | Desktop · Plugins → Add plugin | CLI · Replace `web` with your Profile |
 | --- | --- | --- |
-| **GitHub Release** | Download [`oh-my-dsh-fleet-0.12.5.tgz`](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/download/v0.12.5/oh-my-dsh-fleet-0.12.5.tgz) and enter its absolute path. | `dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.12.5.tgz" --ignore-scripts` |
+| **GitHub Release** | Download [`oh-my-dsh-fleet-0.16.7.tgz`](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/download/v0.16.7/oh-my-dsh-fleet-0.16.7.tgz) and enter its absolute path. | `dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.16.7.tgz" --ignore-scripts` |
 | **GitHub repository** | Paste `https://github.com/ohmyskyhigh/oh-my-dsh-fleet` to install the default branch. | `dsh plugin --profile web add github:ohmyskyhigh/oh-my-dsh-fleet --ignore-scripts` |
 | **[npm](https://www.npmjs.com/package/oh-my-dsh-fleet/v/0.12.5)** | Enter `oh-my-dsh-fleet@0.12.5`. | `dsh plugin --profile web add --save-exact oh-my-dsh-fleet@0.12.5` |
 
@@ -30,7 +30,7 @@ The previous package was `@dsh-fleet/shell`. Wait for active work to stop before
 
 ```sh
 dsh plugin --profile web remove @dsh-fleet/shell
-dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.12.5.tgz" --ignore-scripts
+dsh plugin --profile web add "/path/to/oh-my-dsh-fleet-0.16.7.tgz" --ignore-scripts
 ```
 
 Use the same Workspace folders and Fleet data location. Existing Tickets, templates, schedules, and `/fleet` commands carry over. [Previous release](https://github.com/ohmyskyhigh/oh-my-dsh-fleet/releases/tag/v0.9.8)
@@ -43,7 +43,7 @@ The screenshots show the actual Fleet interface with isolated demo data. Click a
 | --- | --- |
 | **Run a Workspace as an operating unit**<br>Open the Workspace **Tickets** list. A Ticket can wait for human approval while other work moves forward as dependencies and available execution slots allow. | ![A documentation Workspace with Tickets waiting for review, needing attention, running, and in draft](.github/assets/fleet-workspace-tickets.png) |
 | **Take one Ticket from SOP to delivery**<br>Check dependencies, attempts, and outputs in the Ticket. Submitted files retain versions, and the delivery area records the final files and evidence. | ![Delivered Ticket showing the deliverable and its version](.github/assets/fleet-delivery-evidence.png) |
-| **Separate sessions and models by node**<br>Each attempt has its own native DSH session and can receive handoff notes and artifacts from previous stages. The Workspace files are shared. Choose models and available reasoning settings for stages and agent reviews separately. | ![Two nodes with different model settings and links to native sessions](.github/assets/fleet-multi-model-sessions.png) |
+| **Native execution tree and per-node models**<br>The Ticket’s Main Agent reports progress. Nodes and Agent reviews run as native Sub Agents with their own model and reasoning settings. Each completed node submits a five-part handoff. | ![Two nodes with different model settings and links to native sessions](.github/assets/fleet-multi-model-sessions.png) |
 | **Inspect every stage**<br>Open a node to see the task summary, stage goal, expected deliverables, and planned skills, tools, and plugins. Open the native session to see the actual execution. | ![Node details with stage plan, deliverables, and planned capabilities](.github/assets/fleet-node-detail.png) |
 | **Return work, rerun, and review again**<br>A return holds downstream work. When rework is configured, designated upstream nodes start a new attempt with feedback and can submit the new version for another review. Automatic rework from agent review follows the configured round limit. | ![Three stages of a return, a second execution attempt, and review of the new version](.github/assets/fleet-rework-cycle.png) |
 

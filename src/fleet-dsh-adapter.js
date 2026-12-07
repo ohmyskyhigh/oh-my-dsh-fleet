@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 // DSH host services; preset mounting is owned by sessionController.create.
 export const adapterInject = ['sessionController', 'sessionQuery', 'agents', 'agentPresets', 'agentDefaultModel'];
 
@@ -6,10 +8,13 @@ function failure(code, message) { return Object.assign(new Error(message), { cod
 function required(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw failure('invalid-input', `${name} must be a non-empty string.`);
 }
-const matches = (message, requestId) => message?.source?.kind === 'user' && message.source.rpcId === requestId;
+// Subagent dispatch inserts its first user message without an rpcId; the inbox message id is the
+// durable anchor there, so both identities are accepted.
+const matches = (message, requestId, messageId) => message?.source?.kind === 'user'
+  && (message.source.rpcId === requestId || (messageId !== undefined && message.id === messageId));
 
 /** Fold raw Session events, never Agent.status. A claimed user can fail before user/message. */
-function observe(log, requestId, sessionId) {
+function observe(log, requestId, sessionId, messageId) {
   if (!Array.isArray(log?.events)) throw failure('invalid-session-log', 'Session query returned no event log.');
   const inherited = log.inheritedEventCount ?? 0;
   if (!Number.isSafeInteger(inherited) || inherited < 0 || inherited > log.events.length) throw failure('invalid-session-log', 'Invalid inherited event count.');
@@ -52,17 +57,17 @@ function observe(log, requestId, sessionId) {
           if (typeof item?.id !== 'string' || ids.has(item.id)) throw failure('invalid-session-log', 'Invalid or duplicate inbox message identity.');
           ids.add(item.id);
         }
-        if (own && removed.some(item => matches(item, requestId))) {
+        if (own && removed.some(item => matches(item, requestId, messageId))) {
           seen = true;
           if (data.outcome === 'canceled') canceled = true;
           else if (data.outcome === undefined) bind(index);
         }
-        if (own && data.inserted.some(item => matches(item, requestId))) seen = true;
+        if (own && data.inserted.some(item => matches(item, requestId, messageId))) seen = true;
         break;
       }
       case 'user/message':
         // Replacement/compaction surface entries are not new admissions.
-        if (own && (event.surfaceOp === undefined || event.surfaceOp === 'append') && matches(data, requestId)) bind(index);
+        if (own && (event.surfaceOp === undefined || event.surfaceOp === 'append') && matches(data, requestId, messageId)) bind(index);
         break;
       case 'assistant/message':
         if (own && requestTurn !== undefined && data?.turn === requestTurn && data.turn === turn && step !== undefined && data.step === step && index > after && data.interrupted !== true && (event.surfaceOp === undefined || event.surfaceOp === 'append') && Array.isArray(data.message?.content)) {
@@ -76,7 +81,7 @@ function observe(log, requestId, sessionId) {
       default: break;
     }
   }
-  const pending = seen && [...queues['next-turn'], ...queues['next-step']].some(item => matches(item, requestId));
+  const pending = seen && [...queues['next-turn'], ...queues['next-step']].some(item => matches(item, requestId, messageId));
   const result = status => ({ seen, inboxPending: queues['next-turn'].length + queues['next-step'].length > 0, result: { status } });
   if (pending) return result('running');
   if (canceled) return result('stopped');
@@ -123,15 +128,15 @@ function reportPreview(blocks) {
 }
 
 // This Session belongs to one attempt. Its first dispatch anchors subsequent admitted followups.
-function progressOf(log, anchor) {
+function progressOf(log, anchor, messageId) {
   let turn, step, turnStart, stepStart, admitted = false, anchored = false;
   const items = [], stepTools = new Set();
   const queues = { 'next-step': [], 'next-turn': [] };
   function admit(messages) {
     if (turn === undefined) return;
-    const users = messages.filter(message => message?.source?.kind === 'user' && message.source.rpcId);
+    const users = messages.filter(message => message?.source?.kind === 'user' && (message.source.rpcId || matches(message, anchor, messageId)));
     if (!users.length) return;
-    if (users.some(message => matches(message, anchor))) anchored = true;
+    if (users.some(message => matches(message, anchor, messageId))) anchored = true;
     if (!anchored || admitted) return;
     admitted = true;
     add(turnStart, 'status', 'Running', { status: 'running' });
@@ -218,15 +223,15 @@ export function createDshAdapter(ctx) {
     if (agent.id !== sessionId) throw failure('agent-identity-mismatch', `Resolved Agent does not match Session ${sessionId}.`);
     return agent;
   }
-  async function read(sessionId, requestId, includeFollowups = false, progressAnchor) {
+  async function read(sessionId, requestId, includeFollowups = false, progressAnchor, messageId, progressMessageId) {
     const log = await ctx.sessionQuery.readSession(sessionId);
-    const original = observe(log, requestId, sessionId);
+    const original = observe(log, requestId, sessionId, messageId);
     const latest = includeFollowups && original.seen ? latestFollowup(log, requestId) : requestId;
-    const observation = latest === requestId ? original : observe(log, latest, sessionId);
-    if (progressAnchor) observation.result.progress = progressOf(log, progressAnchor);
+    const observation = latest === requestId ? original : observe(log, latest, sessionId, latest);
+    if (progressAnchor) observation.result.progress = progressOf(log, progressAnchor, progressMessageId);
     return observation;
   }
-  function send({ sessionId, requestId, text }, mode) {
+  function send({ sessionId, requestId, text, subagent = false }, mode) {
     required(sessionId, 'sessionId'); required(requestId, 'requestId'); required(text, 'prompt');
     const key = JSON.stringify([sessionId, requestId]);
     let record = requests.get(key);
@@ -239,10 +244,13 @@ export function createDshAdapter(ctx) {
       if (observed.seen || record.accepted) return { messageId: requestId };
       if (record.attempted) throw failure('submission-uncertain', `Request ${requestId} has an uncertain admission; inspect or explicitly retry with a new request ID.`);
       record.attempted = true;
-      const response = await ctx.sessionController.prompt({ sessionId, requestId, content: [{ type: 'text', text }], mode }, new AbortController().signal);
-      if (response?.accepted !== true) throw failure('submission-uncertain', 'DSH did not confirm prompt admission.');
+      const signal = new AbortController().signal;
+      const response = subagent
+        ? await ctx.get('subagents').prompt({ childSessionId: sessionId, requestId, content: [{ type: 'text', text }], delivery: mode }, signal)
+        : await ctx.sessionController.prompt({ sessionId, requestId, content: [{ type: 'text', text }], mode }, signal);
+      if (subagent ? !response?.messageId : response?.accepted !== true) throw failure('submission-uncertain', 'DSH did not confirm prompt admission.');
       record.accepted = true;
-      return { messageId: requestId };
+      return { messageId: subagent ? response.messageId : requestId };
     });
     record.inflight = task;
     task.then(() => { record.inflight = undefined; }, () => { record.inflight = undefined; });
@@ -264,7 +272,7 @@ export function createDshAdapter(ctx) {
     scheduleEdit: request => scheduleCall('edit', request),
     scheduleView: request => scheduleCall('view', request),
     scheduleHistory: request => ctx.get?.('schedule')?.history ? scheduleCall('history', request) : Promise.resolve({records:[]}),
-    async create({ workspaceId, profile = {}, title, modelSelection }) {
+    async create({ workspaceId, profile = {}, title, modelSelection, sessionId }) {
       required(workspaceId, 'workspaceId');
       if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw failure('invalid-profile', 'profile must be an object.');
       for (const key of ['model', 'provider', 'parameters', 'temperature', 'maxTokens', 'reasoningEffort']) {
@@ -278,7 +286,8 @@ export function createDshAdapter(ctx) {
           throw failure('unsupported-profile', 'Host model selection services are unavailable; cannot apply modelSelection.');
         }
       }
-      const request = { workspaceId };
+      if (sessionId !== undefined) required(sessionId, 'sessionId');
+      const request = { workspaceId, ...(sessionId !== undefined ? { sessionId } : {}) };
       if (profile.agentPreset !== undefined) {
         required(profile.agentPreset, 'profile.agentPreset');
         if (!ctx.agentPresets?.resolve) throw failure('preset-unavailable', 'The DSH agent preset registry is unavailable.');
@@ -328,18 +337,101 @@ export function createDshAdapter(ctx) {
         return { sessionId: agent.id, woke };
       });
     },
-    submit({ sessionId, requestId, prompt }) { return send({ sessionId, requestId, text: prompt }, 'queue'); },
-    message({ sessionId, requestId, text }) { return send({ sessionId, requestId, text }, 'steer'); },
+    /** Current host default route, frozen at dispatch so Sub Agents never inherit the Main Agent's route. */
+    defaultSelection() {
+      const current = ctx.agentDefaultModel?.currentSelection?.();
+      if (!current || typeof current.provider !== 'string' || typeof current.model !== 'string') return null;
+      return { provider: current.provider, model: current.model, ...(current.reasoningEffort !== undefined ? { reasoningEffort: current.reasoningEffort } : {}) };
+    },
+    async readHumanReviewAnswer({ sessionId, questionId }) {
+      const log = await ctx.sessionQuery.readSession(sessionId);
+      let active, answers;
+      const parse = value => { try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return null; } };
+      const parseContent = blocks => parse(blocks?.find(block => block.type === 'text')?.text);
+      for (const event of log.events.slice(log.inheritedEventCount ?? 0)) {
+        const data = event.data;
+        if ((event.type === 'tool/call' || event.type === 'tool/ptc-dispatch') && data.name === 'ask_user_question') {
+          const questions = parse(data.arguments)?.questions;
+          if (!Array.isArray(questions) || !questions.some(q => q?.id === questionId)) continue;
+          active = { callId: event.type === 'tool/call' ? data.callId : data.subCallId, questions };
+          answers = event.type === 'tool/ptc-dispatch' && !data.isError ? parseContent(data.content)?.answers : undefined;
+        } else if (active?.callId && event.type === 'tool/result' && data.message?.toolCallId === active.callId && !data.error && !data.message.isError) {
+          answers = parseContent(data.message.content)?.answers;
+        } else if (active?.callId && event.type === 'user/message' && data.source?.kind === 'user-question-reply' && data.source.callId === active.callId && data.source.outcome === 'answered') {
+          answers = parseContent(data.content)?.answers;
+        }
+      }
+      if (!active?.callId || !Array.isArray(answers)) return null;
+      const choice = answers.find(item => item?.id === questionId);
+      const question = active.questions.find(item => item.id === questionId);
+      const selected = choice?.selected;
+      if (!Array.isArray(selected) || selected.length !== 1 || choice.custom || !question.options?.some(option => option.label === selected[0])) return null;
+      const feedback = answers.find(item => item?.id === `${questionId}-feedback`)?.custom;
+      return { callId: active.callId, answer: selected[0], ...(typeof feedback === 'string' && feedback.trim() ? { feedback } : {}) };
+    },
+    async childBelongsTo({ sessionId, parentSessionId }) {
+      const { session } = await ctx.sessionQuery.readSession(sessionId);
+      return session?.id === sessionId && session.origin === 'subagent' && session.parentSession === parentSessionId;
+    },
+    async recoverMainSession({ workspaceId, sessionId }) {
+      const attached = () => ctx.workspaceRegistry?.get(workspaceId)?.sessionIds.includes(sessionId)
+        && !ctx.workspaceRegistry.archivedSessionIds?.includes(sessionId);
+      if (!attached()) return false;
+      const { session } = await ctx.sessionQuery.readSession(sessionId);
+      return !!(session?.id === sessionId && session.origin !== 'subagent' && !session.parentSession && attached());
+    },
+    /** Reattach one ordinary Session through DSH; Sub Agents recover through their live Main Agent instead. */
+    async ensureSession({ sessionId }) {
+      required(sessionId, 'sessionId');
+      if (ctx.agents.get(sessionId)) return { sessionId, resolved: false };
+      if (typeof ctx.sessionController.resolveAgent !== 'function') throw failure('agent-unavailable', 'The Host exposes no Session resolution.');
+      const resolved = await ctx.sessionController.resolveAgent(sessionId);
+      if (resolved?.error !== undefined) throw resolved.error;
+      if (resolved?.agent?.id !== sessionId) throw failure('agent-identity-mismatch', `Resolved Agent does not match Session ${sessionId}.`);
+      return { sessionId, resolved: true };
+    },
+    /** Tell the Main Agent about progress so it can report to the user; caller delivery keeps it out of any child. */
+    async promptMain({ sessionId, text, requestId }) {
+      required(sessionId, 'sessionId'); required(text, 'text');
+      const response = await ctx.sessionController.prompt({ sessionId, requestId: requestId ?? `fleet-report-${randomUUID()}`, mode: 'queue', content: [{ type: 'text', text }] }, new AbortController().signal);
+      if (response?.accepted !== true) throw failure('submission-uncertain', 'DSH did not confirm the progress report.');
+      return { messageId: requestId ?? null };
+    },
+    /** Start one Node or Gate Sub Agent under the ticket's Main Agent; caller delivery keeps the Main Agent out of the result path. */
+    async spawnChild({ parentSessionId, childId, prompt, label, agentOptions, providerName = 'spawn', name, signal }) {
+      required(parentSessionId, 'parentSessionId'); required(prompt, 'prompt');
+      const subagents = ctx.get?.('subagents');
+      if (typeof subagents?.startActivation !== 'function') throw failure('unsupported-profile', 'The DSH subagent service is unavailable; Sub Agent dispatch cannot start.');
+      const parent = ctx.agents.get(parentSessionId);
+      if (!parent) throw failure('agent-unavailable', `Main Agent ${parentSessionId} is not live; restore it before dispatching Sub Agents.`);
+      const activation = await subagents.startActivation({
+        provider: providerName, parent, label, prompt: [{ type: 'text', text: prompt }], delivery: 'caller',
+        ...(childId !== undefined ? { childId } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(agentOptions !== undefined ? { agentOptions } : {}),
+        signal: signal ?? new AbortController().signal,
+      });
+      return { sessionId: activation.childId, messageId: activation.messageId ?? null, name: activation.name ?? null };
+    },
+    submit({ sessionId, requestId, prompt, subagent }) { return send({ sessionId, requestId, text: prompt, subagent }, 'queue'); },
+    message({ sessionId, requestId, text, subagent }) { return send({ sessionId, requestId, text, subagent }, 'steer'); },
     // Cold durable pending work is reported as running evidence, never resumed or re-submitted here.
-    async inspect({ sessionId, requestId, includeFollowups = false, progressAnchor }) {
+    async inspect({ sessionId, requestId, includeFollowups = false, progressAnchor, messageId, progressMessageId }) {
       required(sessionId, 'sessionId');
       if (typeof requestId !== 'string' || !requestId.trim()) return { status: 'unknown' };
-      try { return (await read(sessionId, requestId, includeFollowups === true, progressAnchor)).result; }
+      try { return (await read(sessionId, requestId, includeFollowups === true, progressAnchor, messageId, progressMessageId)).result; }
       catch (error) { return { status: 'unknown', error: errorText(error) }; }
     },
-    cancel({ sessionId }) {
+    cancel({ sessionId, subagent = false }) {
       required(sessionId, 'sessionId');
       return serial(sessionId, async () => {
+        if (subagent) {
+          const subagents = ctx.get?.('subagents');
+          if (typeof subagents?.interruptByUser !== 'function') throw failure('agent-unavailable', 'The DSH subagent interrupt service is unavailable.');
+          const receipt = await subagents.interruptByUser(sessionId);
+          if (receipt?.accepted !== true) throw failure('submission-uncertain', 'DSH did not acknowledge the interrupt.');
+          return { stopped: false, accepted: true };
+        }
         const agent = await resolveAgent(sessionId);
         if (typeof agent.cancel !== 'function') throw failure('agent-unavailable', `Session ${sessionId} has no Agent available to stop.`);
         // A lazy Agent may return a Promise here. No keepInbox option: clear both queues.

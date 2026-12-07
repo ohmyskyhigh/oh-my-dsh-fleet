@@ -425,6 +425,29 @@ export class FleetStore {
     }
   }
   static handleFileRelPath(ticketId, nodeId) { return path.join('.fleet', 'tickets', digest(JSON.stringify(ticketId)), 'handles', `${digest(JSON.stringify(nodeId)).slice(0, 16)}.handle.json`); }
+  static handoffFileRelPath(ticketId, nodeId, version, nonce) { return path.join('.fleet', 'tickets', digest(JSON.stringify(ticketId)), 'handoffs', digest(JSON.stringify(nodeId)).slice(0, 16), `v${version}-${nonce}.md`); }
+  // Agent-written handoff: the five-point narrative is stored verbatim, newest version last, so a
+  // downstream Agent can be given one immutable version instead of a mutable path.
+  static async writeHandoffFile({ workspaceDir, ticketId, nodeId, attemptId, version, text, artifacts }) {
+    const ws = absolute(workspaceDir, 'workspaceDir');
+    id(ticketId, 'ticketId'); id(nodeId, 'nodeId');
+    if (!Number.isSafeInteger(version) || version < 1) fail('handoff version must be a positive integer');
+    if (typeof text !== 'string' || !text.trim()) fail('handoff text must be non-empty');
+    const rel = FleetStore.handoffFileRelPath(ticketId, nodeId, version, randomUUID());
+    const file = path.join(ws, rel), dir = path.dirname(file);
+    await directory(dir);
+    const refs = (artifacts ?? []).map(a => `${a.artifactId} v${a.version}`).join(', ');
+    const body = [
+      `# Handoff · ${nodeId} · v${version}`, '',
+      `- ticket: ${ticketId}`, `- node: ${nodeId}`, `- attempt: ${attemptId}`,
+      `- written: ${new Date().toISOString()}`, ...(refs ? [`- artifacts: ${refs}`] : []),
+      '', '---', '', text.trim(), ''
+    ].join('\n');
+    const tmp = `${file}.${randomUUID().slice(0, 8)}.tmp`;
+    try { await fs.writeFile(tmp, body, 'utf8'); await fs.rename(tmp, file); } catch (error) { await fs.rm(tmp, { force: true }).catch(() => {}); throw error; }
+    await syncDirectory(dir);
+    return { path: rel.replace(/\\/g, '/'), version, sha256: digest(body) };
+  }
   // Default handle file (handoff manifest): one stable file per Node, rewritten on every fleet_submit so the
   // next Agent (and the user) can read the latest sealed versions, hashes and handoff from disk.
   static async writeHandleFile({ workspaceDir, ticketId, nodeId, handle }) {

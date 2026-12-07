@@ -23,7 +23,7 @@ for (const key of ['.', './runtime', './client', './icon']) {
   assert.ok(target.startsWith(root), `Export escapes package: ${key}`);
   assert.ok((await stat(target)).isFile(), `Missing export: ${key}`);
 }
-const javascript = ['index.js', 'runtime.js', 'client.js', 'src/fleet-core.js', 'src/fleet-model.js', 'src/fleet-store.js', 'src/fleet-service.js', 'src/fleet-dsh-adapter.js', 'src/fleet-chat.js', 'src/fleet-dashboard-api.js', 'src/fleet-runtime-lifecycle.js'];
+const javascript = ['index.js', 'runtime.js', 'client.js', 'src/fleet-core.js', 'src/fleet-model.js', 'src/fleet-store.js', 'src/fleet-service.js', 'src/fleet-dsh-adapter.js', 'src/fleet-chat.js', 'src/fleet-dashboard-api.js', 'src/fleet-runtime-lifecycle.js', 'src/fleet-capability-policy.js'];
 for (const filename of javascript) {
   assert.ok(manifest.files.includes(filename), `Runtime file is not distributed: ${filename}`);
   const result = spawnSync(process.execPath, ['--check', path.join(root, filename)], { stdio: 'inherit' });

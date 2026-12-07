@@ -254,6 +254,34 @@ if (args.includes('--serve')) {
       await page.locator(`[data-fleet-node-session="${sessionId}"]`).click(); await page.locator(`[data-native-session="${sessionId}"]`).waitFor();
       assert.equal((await snapshot()).calls.filter(c => c.kind === 'session').at(-1).id, sessionId); await openWorkspace('alpha');
     });
+    await check('Ticket page opens the conversation that manages the Ticket (P-79)', async () => {
+      await ticket('running');
+      const origin=fixture.seed.alpha.find(t=>t.id==='running').originSessionId;
+      assert.equal(origin,'seed');
+      await page.locator('[data-fleet-origin-session="running"]').click();
+      await page.locator(`[data-native-session="${origin}"]`).waitFor();
+      assert.equal((await snapshot()).calls.filter(c => c.kind === 'session').at(-1).id, origin, 'one explicit native Session reveal');
+      assert.equal(await page.locator('.fl-head').count(),0,'the Fleet panel gives way to the native conversation');
+      await openWorkspace('alpha');
+    });
+    await check('Ticket rows and board cards jump to the managing conversation (P-79)', async () => {
+      const origin=fixture.seed.alpha.find(t=>t.id==='running').originSessionId;
+      await tab('tickets');
+      await page.locator('[data-fleet-origin-session="running"][data-fleet-origin-session-surface="list"]').click();
+      await page.locator(`[data-native-session="${origin}"]`).waitFor();
+      assert.equal((await snapshot()).calls.filter(c => c.kind === 'session').at(-1).id, origin, 'list row jump reveals the managing Session');
+      await openWorkspace('alpha');
+      await tab('tickets');
+      await page.getByRole('button', { name: '看板', exact: true }).click();
+      await page.locator('[data-fleet-board] [data-open-ticket="running"]').waitFor();
+      await page.locator('[data-fleet-origin-session="running"][data-fleet-origin-session-surface="board"]').click();
+      await page.locator(`[data-native-session="${origin}"]`).waitFor();
+      assert.equal((await snapshot()).calls.filter(c => c.kind === 'session').at(-1).id, origin, 'board card jump reveals the managing Session');
+      await openWorkspace('alpha');
+      await tab('tickets');
+      await page.getByRole('button', { name: '列表', exact: true }).click();
+      await page.locator('[data-fleet-origin-session-surface="list"]').first().waitFor();
+    });
     await check('shared surface stacks in narrow containers and pairs canvas with node settings in wide ones', async () => {
       const original=page.viewportSize();
       try {
@@ -379,7 +407,7 @@ if (args.includes('--serve')) {
       await action('pass', () => page.getByRole('dialog').getByRole('button', { name: '确认保存', exact: true }).click());
       const gate = (await readTicket('alpha', 'returned')).gates[0];
       assert.equal(gate.status, 'passed'); assert.deepEqual(gate.reviews, before.gates[0].reviews); assert.equal(gate.humanOverride.actor.userId, 'dsh-dashboard');
-      await page.getByText('已记录人工覆盖', { exact: true }).waitFor();
+      await page.locator('[data-fleet-gate="quality"]').getByText('已通过', { exact: true }).waitFor();
     });
     await check('completion facts separate execution, self-reported evidence and acceptance', async () => {
       await ticket('evidence');
@@ -553,13 +581,14 @@ if (args.includes('--serve')) {
       await dialog.locator('[data-fleet-draft-gate="quality"]').click();
       await dialog.locator('[data-fleet-gate-edit="quality"]').click();
       await dialog.locator('[data-fleet-gate-evidence]').check();
-      await dialog.locator('[data-fleet-gate-rework]').check();
-      await dialog.locator('[data-fleet-gate-maxrounds]').fill('3');
+      await dialog.locator('[data-fleet-gate-human-rework]').waitFor();
+      assert.equal(await dialog.locator('[data-fleet-gate-rework], [data-fleet-gate-maxrounds]').count(), 0);
+      await dialog.locator('[data-fleet-gate-reworksession]').selectOption('new');
       await action('draft-save', () => dialog.getByRole('button', { name: '应用', exact: true }).click());
       let raw = await fixture.service.read('alpha', 'running');
       const gate = raw.plan.gates.find(g => g.id === 'quality');
       assert.equal(gate.requireEvidence, true);
-      assert.equal(gate.rework.maxRounds, 3);
+      assert.deepEqual(gate.rework, { reworkSession: 'new' });
       await dialog.locator('.fl-popout').getByRole('button', { name: '关闭', exact: true }).click();
       await dialog.locator('.fl-popout').waitFor({ state: 'hidden' });
       await dialog.locator('[data-fleet-draft-node="build"]').click();

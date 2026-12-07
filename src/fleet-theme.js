@@ -38,6 +38,9 @@ export const fleetStyles = `
 .dsh-fleet-shell .fl-head p {color:var(--fl-muted);margin-top:8px;max-width:72ch;overflow-wrap:anywhere}
 .dsh-fleet-shell .fl-crumb {display:flex;justify-content:space-between;gap:12px;align-items:center;min-height:32px;font-size:12px;flex-wrap:wrap}
 .dsh-fleet-shell .fl-crumb strong {font-weight:600}
+.dsh-fleet-shell .fl-crumb-root {appearance:none;border:0;background:transparent;padding:2px 4px;margin:-2px -4px;border-radius:4px;font:inherit;font-weight:600;color:inherit;cursor:pointer}
+.dsh-fleet-shell .fl-crumb-root:hover {text-decoration:underline;background:color-mix(in srgb,var(--fl-fg) 6%,transparent)}
+.dsh-fleet-shell .fl-crumb-root:focus-visible {outline:2px solid var(--fl-running);outline-offset:1px}
 .dsh-fleet-shell .fl-crumb-actions {justify-content:flex-end;margin-inline-start:auto;max-width:100%}
 .dsh-fleet-shell .fl-crumb [data-fleet-workspace-title] {overflow-wrap:anywhere;min-width:0}
 .dsh-fleet-shell .fl-language {display:inline-flex;align-items:center;gap:8px;flex:0 0 auto;max-width:100%;font-size:12px;color:var(--fl-muted)}
@@ -223,9 +226,12 @@ export const fleetStyles = `
 .dsh-fleet-shell .fl-kanban {display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:16px;overflow:auto;padding-bottom:8px}
 .dsh-fleet-shell .fl-kcol {min-width:0}
 .dsh-fleet-shell .fl-khead {display:flex;gap:8px;align-items:center;margin-bottom:12px;font-size:12px;font-weight:600}
-.dsh-fleet-shell .fl-kcard {display:block;width:100%;padding:14px;margin-bottom:10px;text-align:left;font:inherit;color:inherit;cursor:pointer}
+.dsh-fleet-shell .fl-kcard {display:block;width:100%;padding:14px;margin-bottom:10px;text-align:left;font:inherit;color:inherit}
 .dsh-fleet-shell .fl-kcard:hover {border-color:var(--fl-ring)}
 .dsh-fleet-shell .fl-kcard h3 {font-size:13px;margin:8px 0;overflow-wrap:anywhere}
+/* P-79: the card opens the Ticket; the jump beside it opens the managing conversation. */
+.dsh-fleet-shell .fl-kopen {display:block;width:100%;padding:0;border:0;background:none;text-align:left;font:inherit;color:inherit;cursor:pointer}
+.dsh-fleet-shell .fl-kjump {margin-top:10px;min-height:26px;padding:2px 8px;font-size:12px;white-space:nowrap}
 .dsh-fleet-shell .fl-attention {background:var(--fl-subtle);border:1px solid var(--fl-border);border-radius:10px;padding:16px;margin-bottom:12px}
 .dsh-fleet-shell .fl-attention h3 {display:flex;gap:8px;align-items:center;margin-bottom:6px}
 .dsh-fleet-shell .fl-attention p {font-size:12px;line-height:1.7}
@@ -457,12 +463,13 @@ export const fleetStyles = `
 .dsh-fleet-shell .fl-stage .fl-pips {overflow:hidden}
 .dsh-fleet-shell .fl-avstack .fl-avatar {color:var(--fl-tone,var(--fl-muted));background:color-mix(in srgb,currentColor 13%,var(--fl-bg));border-radius:6px}
 .dsh-fleet-shell .fl-glist:has(.fl-grow-with-actions) {overflow:visible}
-.dsh-fleet-shell .fl-grow-with-actions {display:grid;grid-template-columns:minmax(0,1fr) 86px;align-items:center;border-bottom:1px solid var(--fl-border)}
+.dsh-fleet-shell .fl-grow-with-actions {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;border-bottom:1px solid var(--fl-border)}
 .dsh-fleet-shell .fl-grow-with-actions:last-child,.dsh-fleet-shell .fl-grow-with-actions .fl-grow {border-bottom:0}
 .dsh-fleet-shell .fl-grow-with-actions > .fl-grow {grid-template-columns:minmax(0,1fr) auto 108px;height:44px;gap:8px;padding:0 8px 0 16px}
 .dsh-fleet-shell .fl-grow-with-actions .fl-upd {grid-column:3;text-align:end}
 .dsh-fleet-shell .fl-grow-notice {cursor:default}
-.dsh-fleet-shell .fl-grow-actions {display:flex;justify-content:flex-end;padding-inline-end:8px}
+.dsh-fleet-shell .fl-grow-actions {display:flex;justify-content:flex-end;align-items:center;gap:4px;padding-inline-end:8px}
+.dsh-fleet-shell .fl-gjump {min-height:26px;padding:2px 8px;font-size:12px;white-space:nowrap}
 .dsh-fleet-shell .fl-draft-menu {position:relative}
 .dsh-fleet-shell .fl-draft-menu > summary::after {content:'▾';margin-inline-start:4px}
 .dsh-fleet-shell .fl-draft-menu[open] > summary::after {content:'▴'}
@@ -486,6 +493,9 @@ export const fleetStyles = `
   .dsh-fleet-shell .fl-grow .fl-avstack {display:none}
   .dsh-fleet-shell .fl-stage {grid-column:2}
   .dsh-fleet-shell .fl-grow-with-actions > .fl-grow {padding-inline-start:10px}
+  /* P-79: the jump must stay reachable when the row stacks, so the actions wrap under it. */
+  .dsh-fleet-shell .fl-grow-with-actions {grid-template-columns:minmax(0,1fr)}
+  .dsh-fleet-shell .fl-grow-actions {justify-content:flex-start;flex-wrap:wrap;padding:0 10px 6px}
 }
 @container fleet (max-width:600px) {
   .dsh-fleet-shell .fl-metrics.fl-strip {row-gap:16px}

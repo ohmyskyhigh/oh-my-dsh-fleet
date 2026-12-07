@@ -78,12 +78,13 @@ export function applyGatePolicy(plan, gateId, { requireEvidence, rework }) {
   if (!gate) throw new Error(`Unknown gate: ${gateId}`);
   if (requireEvidence) gate.requireEvidence = true; else delete gate.requireEvidence;
   if (rework) {
-    if (!Number.isSafeInteger(rework.maxRounds) || rework.maxRounds < 0) throw new Error('rework.maxRounds must be a safe integer >= 0');
+    const isAgent = gate.reviewer?.kind === 'agent';
+    if (isAgent && (!Number.isSafeInteger(rework.maxRounds) || rework.maxRounds < 0)) throw new Error('rework.maxRounds must be a safe integer >= 0');
     const nodeIds = new Set((next.nodes ?? []).map(n => n.id));
     const targets = cleanList(rework.targetNodes);
     if (targets.some(id => !nodeIds.has(id))) throw new Error('rework.targetNodes must reference plan nodes');
     if (rework.reworkSession !== undefined && !['reuse', 'new'].includes(rework.reworkSession)) throw new Error('rework.reworkSession must be "reuse" or "new"');
-    gate.rework = { maxRounds: rework.maxRounds, ...(targets.length ? { targetNodes: targets } : {}), ...(typeof rework.scopeNote === 'string' && rework.scopeNote.trim() ? { scopeNote: rework.scopeNote.trim() } : {}), ...(rework.reworkSession === 'new' ? { reworkSession: 'new' } : {}) };
+    gate.rework = { ...(isAgent ? { maxRounds: rework.maxRounds } : {}), ...(targets.length ? { targetNodes: targets } : {}), ...(typeof rework.scopeNote === 'string' && rework.scopeNote.trim() ? { scopeNote: rework.scopeNote.trim() } : {}), ...(rework.reworkSession === 'new' ? { reworkSession: 'new' } : {}) };
   } else delete gate.rework;
   return next;
 }
@@ -163,11 +164,26 @@ export function createFleetViews(React) {
   const json = value => JSON.stringify(value ?? {}, null, 2);
   const list = value => Array.isArray(value) ? value : [];
   const text = value => typeof value === 'string' ? value : json(value);
-  const tones = {running:'running',draft:'neutral',pending:'waiting','stop-requested':'waiting',stopped:'neutral',delivered:'success',completed:'success',passed:'success',returned:'danger',failed:'danger',interrupted:'danger',cancelled:'neutral'};
-  const names = {skipped:['已跳过','Skipped'],matched:['已命中','Matched'],superseded:['已替代','Superseded'],draft:['草稿','Draft'],running:['执行中','Running'],'stop-requested':['正在停止','Stopping'],stopped:['已停止','Stopped'],delivered:['已交付','Delivered'],pending:['待执行','Pending'],completed:['已完成','Completed'],passed:['已通过','Passed'],returned:['已退回','Returned'],failed:['执行失败','Failed'],interrupted:['待核对','Interrupted'],cancelled:['已取消','Cancelled']};
+  const tones = {scheduled:'waiting',running:'running',draft:'neutral',pending:'waiting','stop-requested':'waiting',stopped:'neutral',delivered:'success',completed:'success',passed:'success',returned:'danger',failed:'danger',interrupted:'danger',cancelled:'neutral'};
+  const names = {scheduled:['已排期','Scheduled'],skipped:['已跳过','Skipped'],matched:['已命中','Matched'],superseded:['已替代','Superseded'],draft:['草稿','Draft'],running:['执行中','Running'],'stop-requested':['正在停止','Stopping'],stopped:['已停止','Stopped'],delivered:['已交付','Delivered'],pending:['待执行','Pending'],completed:['已完成','Completed'],passed:['已通过','Passed'],returned:['已退回','Returned'],failed:['执行失败','Failed'],interrupted:['待核对','Interrupted'],cancelled:['已取消','Cancelled']};
   const button = (label, onClick, props = {}) => h('button',{type:'button',className:'fl-btn',onClick,...props},label);
   const badge = (label, tone='neutral') => h('span',{className:'fl-badge','data-tone':tone},label);
   const status = (value,L) => badge(names[value] ? L(...names[value]) : value,tones[value]);
+  // 「已排期」是派生显示状态，不是持久化的 Ticket 状态：草稿／已停止且挂有启用或暂停中的系列时成立。
+  // 生命周期（启动、编辑、放弃）仍按真实 status 判断；系列结束、被宿主删除或 Ticket 被放弃时自动失效。
+  function scheduleOf(ticket,items) {
+    if(!ticket||ticket.abandonedAt||!['draft','stopped'].includes(ticket.status))return null;
+    if(ticket.incompatible===true||(ticket.plan!==undefined&&isIncompatibleDraft(ticket)))return null;
+    const sources=(Array.isArray(items)?items:[]).filter(item=>item?.sourceTicketId===ticket.id&&['active','paused'].includes(item.status));
+    if(!sources.length)return null;
+    const active=sources.filter(item=>item.status==='active'),pool=active.length?active:sources;
+    const timed=pool.map(item=>{const next=item.triggerSeriesId?null:nextSeriesTime(item);const at=next==null?null:next instanceof Date?next:new Date(next);return {item,at:at&&Number.isFinite(at.getTime())?at:null};}).filter(entry=>entry.at).sort((a,b)=>a.at-b.at);
+    const pick=timed[0]??{item:pool[0],at:null};
+    return {seriesId:pick.item.id,name:pick.item.name,status:active.length?'active':'paused',nextAt:pick.at?pick.at.toISOString():null,zone:seriesZone(pick.item),follows:Boolean(pick.item.triggerSeriesId)};
+  }
+  const scheduleLabel=(info,L)=>info.status==='paused'?L('排期已暂停','Schedule paused'):info.nextAt?`${L('已排期','Scheduled')} · ${zoneTimestamp(info.nextAt,info.zone,L)}`:info.follows?`${L('已排期','Scheduled')} · ${L('随上游建票','on upstream')}`:L('已排期','Scheduled');
+  const scheduleBadge=(info,L)=>h('span',{className:'fl-badge','data-tone':info.status==='paused'?'neutral':'waiting','data-fleet-scheduled':info.seriesId},scheduleLabel(info,L));
+  const ticketStatus = (ticket,L) => ticket?.scheduled ? scheduleBadge(ticket.scheduled,L) : status(ticket.status,L);
   const row = (...children) => h('div',{className:'fl-row'},...children);
   const empty = (message,action) => h('div',{className:'fl-empty'},h('p',null,message),action);
   const kv = (label,value) => h('div',{className:'fl-kv',key:label},h('span',null,label),h('span',null,value));
@@ -1058,10 +1074,10 @@ export function createFleetViews(React) {
     return h('article',{className:'fl-card fl-metric'},h('div',{className:'fl-muted fl-small'},label),h('strong',attributes,value),h('p',null,description));
   }
   // Dashboard redesign v0.1: status-grouped dense list / board helpers (no priority field).
-  const GROUP_ORDER=['waiting','attention','running','draft','delivered','stopped'];
-  const groupOf=t=>hasIssues(t)?'attention':waiting(t).length||waitingUpstream(t)?'waiting':t.status==='running'?'running':t.status==='draft'?'draft':t.status==='delivered'?'delivered':'stopped';
-  const groupLabel=(k,L)=>({waiting:L('等待中','Waiting'),attention:L('待处理问题','Needs attention'),running:L('进行中','In progress'),draft:L('草稿','Draft'),delivered:L('已交付','Delivered'),stopped:L('已停止','Stopped')}[k]);
-  const toneColor=k=>({waiting:'var(--fl-waiting)',attention:'var(--fl-danger)',running:'var(--fl-running)',delivered:'var(--fl-success)'}[k]||'var(--fl-muted)');
+  const GROUP_ORDER=['waiting','attention','running','scheduled','draft','delivered','stopped'];
+  const groupOf=t=>hasIssues(t)?'attention':waiting(t).length||waitingUpstream(t)?'waiting':t.status==='running'?'running':t.scheduled?'scheduled':t.status==='draft'?'draft':t.status==='delivered'?'delivered':'stopped';
+  const groupLabel=(k,L)=>({waiting:L('等待中','Waiting'),attention:L('待处理问题','Needs attention'),running:L('进行中','In progress'),scheduled:L('已排期','Scheduled'),draft:L('草稿','Draft'),delivered:L('已交付','Delivered'),stopped:L('已停止','Stopped')}[k]);
+  const toneColor=k=>({waiting:'var(--fl-waiting)',scheduled:'var(--fl-waiting)',attention:'var(--fl-danger)',running:'var(--fl-running)',delivered:'var(--fl-success)'}[k]||'var(--fl-muted)');
   const pips=nodes=>h('span',{className:'fl-pips','aria-hidden':true},...list(nodes).map((n,i)=>h('i',{key:i,'data-s':n.status||'pending'})));
   function avstack(nodes,agents) {
     const assigned = list(nodes).filter(node=>node.agentId);
@@ -1086,12 +1102,12 @@ export function createFleetViews(React) {
         const title=ticketTitle(t);
         const content=[h('span',{className:'fl-ttl',title},h('strong',null,title)),
           incompatible&&incompatibleBadge(t,L),
-          h('span',{className:'fl-small fl-muted fl-upd'},timestamp(t.updatedAt||list(t.events).at(-1)?.time,L))];
+          t.scheduled&&scheduleBadge(t.scheduled,L),          h('span',{className:'fl-small fl-muted fl-upd'},timestamp(t.updatedAt||list(t.events).at(-1)?.time,L))];
         const main=incompatible
           ? h('div',{className:'fl-grow fl-grow-notice'},...content)
           : h('button',{type:'button',className:'fl-grow','data-open-ticket':t.id,onClick:()=>navigate('ticket',{ticketId:t.id,nodeId:null})},...content);
         return h('div',{key:t.id,className:'fl-grow-with-actions','data-fleet-ticket':t.id,...(incompatible?{'data-fleet-incompatible-title':t.id}:{})},
-          main,h('div',{className:'fl-grow-actions'},actions));
+          main,h('div',{className:'fl-grow-actions'},originSessionEntry(t,o,{className:'fl-btn fl-btn-ghost fl-btn-sm fl-gjump',attributes:{'data-fleet-origin-session':t.id,'data-fleet-origin-session-surface':'list'}}),actions));
       }))));
   }
   function ticketBoard(tickets,o) {
@@ -1099,13 +1115,25 @@ export function createFleetViews(React) {
     return h('div',{className:'fl-kanban','data-fleet-board':''},...['waiting','attention','running','delivered'].map(k=>{
       const items=tickets.filter(t=>groupOf(t)===k);
       return h('div',{className:'fl-kcol',key:k},h('div',{className:'fl-khead'},h('span',{className:'fl-dot',style:{color:toneColor(k)}}),groupLabel(k,L),h('span',{className:'fl-count fl-muted'},items.length)),
-        ...items.map(t=>h('button',{key:t.id,type:'button',className:'fl-card fl-kcard','data-fleet-ticket':t.id,'data-open-ticket':t.id,onClick:()=>navigate('ticket',{ticketId:t.id,nodeId:null})},
-          h('span',{className:'fl-row fl-between'},h('span',{className:'fl-mono fl-muted fl-small'},t.id),h('span',{className:'fl-badge','data-tone':{waiting:'waiting',attention:'danger',running:'running',delivered:'success'}[k]},groupLabel(k,L))),
-          h('h3',null,ticketTitle(t)),h('div',{className:'fl-row fl-between'},avstack(t.nodes,t.snapshot?.agents||t.plan?.agents),pips(t.nodes)))));
+        ...items.map(t=>h('article',{key:t.id,className:'fl-card fl-kcard','data-fleet-ticket':t.id},
+          h('button',{type:'button',className:'fl-kopen','data-open-ticket':t.id,'aria-label':L(`打开任务「${ticketTitle(t)}」`,`Open Ticket “${ticketTitle(t)}”`),onClick:()=>navigate('ticket',{ticketId:t.id,nodeId:null})},
+            h('span',{className:'fl-row fl-between'},h('span',{className:'fl-mono fl-muted fl-small'},t.id),h('span',{className:'fl-badge','data-tone':{waiting:'waiting',attention:'danger',running:'running',delivered:'success'}[k]},groupLabel(k,L))),
+            h('h3',null,ticketTitle(t)),h('div',{className:'fl-row fl-between'},avstack(t.nodes,t.snapshot?.agents||t.plan?.agents),pips(t.nodes))),
+          originSessionEntry(t,o,{className:'fl-btn fl-btn-ghost fl-btn-sm fl-kjump',attributes:{'data-fleet-origin-session':t.id,'data-fleet-origin-session-surface':'board'}}))));
     }));
   }
   const canDeleteDraft=ticket=>ticket?.status==='draft'&&!ticket.execution;
   const ticketTitle=ticket=>[ticket.title,ticket.plan?.title,readableTitle(ticket.goal??ticket.plan?.goal),readableTitle(ticket.plan?.ticket?.goal)].find(value=>typeof value==='string'&&value.trim())||ticket.id;
+  // P-79: one shared entry for the conversation that manages a Ticket (originSessionId).
+  // It only delegates native Session navigation; every surface uses the same visibility rule.
+  const originSessionOf=ticket=>typeof ticket?.originSessionId==='string'&&ticket.originSessionId.trim()?ticket.originSessionId.trim():null;
+  function originSessionEntry(ticket,o,{label,className='fl-btn fl-btn-ghost',attributes={}}={}) {
+    const id=originSessionOf(ticket);
+    if(!id||typeof o.openChat!=='function')return null;
+    const L=o.L||language(o), sessionTitle=o.sessionMap?.[id]?.title;
+    const title=`${L('在原生对话中打开管理此 Ticket 的会话','Open the native conversation that manages this Ticket')} · ${sessionTitle||id}`;
+    return button(label||L('打开管理会话 ↗','Open managing conversation ↗'),()=>o.openChat(id),{className,title,...attributes});
+  }
   function draftActions(ticket,o,incompatible) {
     const {L,busy,openDialog}=o;
     const title=ticketTitle(ticket);
@@ -1146,7 +1174,7 @@ export function createFleetViews(React) {
       rawGoal&&h('div',{className:'fl-spaced'},h('p',{className:'fl-small fl-muted'},L('原始需求','Original request')),h('p',{className:'fl-pre-wrap','data-fleet-incompatible-goal':ticket.id},text(rawGoal))),
       reasons.length>0&&h('div',{className:'fl-spaced'},h('p',{className:'fl-small fl-muted'},L('不兼容原因','Why it is incompatible')),h('ul',{'data-fleet-incompatible-reasons':ticket.id},...reasons.map((r,i)=>h('li',{key:i},`${r.path||'plan'} — ${r.message}`)))),
       ...agentGates.map(gate=>h('details',{key:gate.id,className:'fl-spaced'},h('summary',null,gate.id),gatePlanSections(gate,list(ticket.plan.nodes).find(node=>node?.id===gate.reviewer.nodeId),ticket.plan.agents,o))),
-      ticket.originSessionId&&typeof o.openChat==='function'&&h('p',null,button(L('打开来源会话 ↗','Open origin session ↗'),()=>o.openChat(ticket.originSessionId),{className:'fl-btn fl-btn-ghost','data-fleet-incompatible-origin':ticket.id})),
+      originSessionOf(ticket)&&typeof o.openChat==='function'&&h('p',null,originSessionEntry(ticket,o,{attributes:{'data-fleet-incompatible-origin':ticket.id}})),
       h('div',{className:'fl-row fl-spaced'},incompatibleBadge(ticket,L),
         ticket.abandonedAt ? badge(L('已放弃执行','Abandoned')) : recreateDraftButton(ticket,o),
         ticket.abandonedAt && typeof o.act==='function' && button(L('恢复此 Ticket','Restore Ticket'),()=>o.act('unabandon',{ticketId:ticket.id,expectedRevision:ticket.revision}),{disabled:o.busy}),
@@ -1174,6 +1202,7 @@ export function createFleetViews(React) {
     if(running)return line('running',`${L('进行中','Running')} · ${running.id}`,goto(running.id));
     if(ticket.status==='delivered')return line('delivered',L('结果已交付','Results delivered'));
     if(waitingUpstream(ticket))return line('waiting',L('已启用自动启动，等待上游交付','Automatic start enabled, awaiting upstream delivery'));
+    if(ticket.scheduled)return null;
     if(ticket.status==='draft')return line('draft',L('草稿待启动','Draft awaiting start'));
     if(ticket.status==='stop-requested')return line('stopped',L('正在停止','Stopping'));
     if(ticket.status==='stopped')return line('stopped',L('已停止','Stopped'));
@@ -1186,7 +1215,7 @@ export function createFleetViews(React) {
       h('tbody',null,...tickets.map(ticket=>h('tr',{key:ticket.id,'data-fleet-ticket':ticket.id},
         h('td',{className:'fl-ticket-title'},ticketLink(ticket,o,{marker:true}),h('p',{className:'fl-mono fl-muted'},ticket.id)),
         h('td',null,ticket.status==='draft'?L('规划草稿','Plan draft'):`${list(ticket.nodes).filter(n=>n.status==='completed').length} / ${list(ticket.nodes).length}`,hasIssues(ticket)&&h('p',{className:'fl-small'},L('有待处理事项','Needs attention'))),
-        h('td',null,status(ticket.status,L)),h('td',{className:'fl-small fl-muted'},timestamp(ticket.updatedAt||list(ticket.events).at(-1)?.time,L)))))) : empty(ui.query?L('没有匹配的任务','No matching Tickets'):L('这个工作区还没有任务','No Tickets in this workspace'),button(L('新建任务','New Ticket'),()=>o.openDialog({kind:'prepare'}),{className:'fl-btn fl-btn-primary'})));
+        h('td',null,ticketStatus(ticket,L)),h('td',{className:'fl-small fl-muted'},timestamp(ticket.updatedAt||list(ticket.events).at(-1)?.time,L)))))) : empty(ui.query?L('没有匹配的任务','No matching Tickets'):L('这个工作区还没有任务','No Tickets in this workspace'),button(L('新建任务','New Ticket'),()=>o.openDialog({kind:'prepare'}),{className:'fl-btn fl-btn-primary'})));
   }
   function sessions(o) {
     const {members,sessionMap,openChat,t}=o;
@@ -1262,11 +1291,11 @@ export function createFleetViews(React) {
   function ticketsView(o) {
     const {L,ui,data,setUI}=o;
     const query=(ui.query||'').toLowerCase();
-    const tickets=list(data.tickets).filter(ticket=>(ui.filter==='all'||!ui.filter||ticket.status===ui.filter)&&`${ticket.id} ${ticketTitle(ticket)} ${ticket.goal}`.toLowerCase().includes(query));
+    const tickets=list(data.tickets).filter(ticket=>(ui.filter==='all'||!ui.filter||(ui.filter==='scheduled'?Boolean(ticket.scheduled):ticket.status===ui.filter))&&`${ticket.id} ${ticketTitle(ticket)} ${ticket.goal}`.toLowerCase().includes(query));
     const board=(ui.ticketsLayout||'list')==='board';
     return h('div',{className:'fl-stack'},h('div',{className:'fl-toolbar'},
       h('input',{className:'fl-search',type:'search',value:ui.query||'',placeholder:L('搜索任务名称或 ID…','Search Tickets…'),'aria-label':L('搜索任务','Search Tickets'),onChange:e=>setUI({query:e.target.value})}),
-      h('select',{'aria-label':L('任务状态','Ticket status'),value:ui.filter||'all',onChange:e=>setUI({filter:e.target.value})},h('option',{value:'all'},L('全部状态','All statuses')),...TICKET_STATUSES.map(value=>h('option',{key:value,value},L(...names[value])))),
+      h('select',{'aria-label':L('任务状态','Ticket status'),value:ui.filter||'all',onChange:e=>setUI({filter:e.target.value})},h('option',{value:'all'},L('全部状态','All statuses')),...TICKET_STATUSES.map(value=>h('option',{key:value,value},L(...names[value]))),h('option',{key:'scheduled',value:'scheduled'},L(...names.scheduled))),
       h('span',{className:'fl-segment',role:'group','aria-label':L('布局','Layout')},
         h('button',{type:'button','aria-pressed':!board,onClick:()=>setUI({ticketsLayout:'list'})},L('列表','List')),
         h('button',{type:'button','aria-pressed':board,onClick:()=>setUI({ticketsLayout:'board'})},L('看板','Board')))),
@@ -1563,10 +1592,11 @@ export function createFleetViews(React) {
         button(L('不同意','Reject'),()=>openDialog({kind:'review',ticketId:ticket.id,gateId:gate.id,decision:'returned'}),{className:'fl-btn fl-btn-sm',disabled:busy,'data-fleet-todo-reject':gate.id}))));
     return h('div',{className:'fl-stack'},!validPlan&&legacyPlan({...o,draft:ticket,onRepair:base=>act('draft-repair',{ticketId:base.id,expectedRevision:base.revision,sessionId:base.originSessionId}),onRegenerate:base=>act('draft-regenerate',{ticketId:base.id,expectedRevision:base.revision,sessionId:base.originSessionId}),onOpenTicket:id=>navigate('ticket',{ticketId:id,nodeId:null})}),
       h('section',{className:'fl-card fl-card-pad','data-fleet-ticket-card':ticket.id},
-        h('div',{className:'fl-row fl-between fl-ticket-meta'},row(o.surface==='side-pane'?null:button(L('← 任务','← Tickets'),()=>navigate('tickets'),{className:'fl-btn fl-btn-ghost'}),h('span',{className:'fl-mono fl-muted fl-small'},ticket.id),status(ticket.status,L),ticket.abandonedAt&&badge(L('已放弃执行','Abandoned'),'neutral')),row(
+        h('div',{className:'fl-row fl-between fl-ticket-meta'},row(o.surface==='side-pane'?null:button(L('← 任务','← Tickets'),()=>navigate('tickets'),{className:'fl-btn fl-btn-ghost'}),h('span',{className:'fl-mono fl-muted fl-small'},ticket.id),ticketStatus(ticket,L),ticket.abandonedAt&&badge(L('已放弃执行','Abandoned'),'neutral')),row(
           draft&&validPlan&&!ticket.abandonedAt&&button(L('确认并启动','Confirm and start'),()=>openDialog({kind:'start',ticketId:ticket.id}),{className:'fl-btn fl-btn-primary',disabled:busy||requiresSchedule||ticket.dependencyReadiness?.ready===false,title:requiresSchedule?seriesStartHint(L):undefined}),
            ordinaryDraft&&!requiresSchedule&&!!ticket.plan?.ticketDependencies?.length&&button(ticket.dependencyAuthorization?L('关闭依赖自动启动','Disable automatic start'):L('上游交付后自动启动','Enable start after upstream delivery'),()=>act(dependencyAction,{ticketId:ticket.id,expectedRevision:ticket.revision}),{disabled:busy||(!ticket.dependencyAuthorization&&!validatePlan(ticket.plan,{mode:'start'}).valid),'data-fleet-dependency-action':dependencyAction}),
           draft&&!ticket.abandonedAt&&validatePlan(ticket.plan,{mode:'start'}).valid&&button(L('安排执行','Schedule'),()=>openDialog({kind:'schedule',ticketId:ticket.id}),{disabled:busy||!!scheduleUnavailable,'data-fleet-schedule-entry':ticket.id,title:scheduleUnavailable||L('按固定钟点一次性或周期执行','Run once or recurring at a fixed wall-clock time')}),
+          originSessionEntry(ticket,o,{attributes:{'data-fleet-origin-session':ticket.id,'data-fleet-origin-session-surface':'ticket'}}),
           validPlan&&button(editable?L('修改草稿','Edit draft'):L('查看计划','View plan'),()=>openDialog({kind:'revise',ticketId:ticket.id,ticket,ticketRevision:ticket.revision}),{disabled:busy}),
           validPlan&&isCurrentPlan(ticket.plan)&&button(L('保存为编排模板','Save as orchestration template'),()=>openDialog({kind:'template-from-ticket',ticketId:ticket.id}),{disabled:busy,'data-fleet-save-orchestration':ticket.id}),
           ticket.status==='running'&&button(L('停止任务','Stop task'),()=>act('stop',{ticketId:ticket.id}),{disabled:busy,className:'fl-btn fl-btn-danger'}),
@@ -1936,7 +1966,7 @@ export function createFleetViews(React) {
   }
   function renderDashboard(options) {
     // Unsupported draft shapes must not enter execution projection before the UI guard.
-    const tickets=list(options.data?.tickets).map(ticket=>isIncompatibleDraft(ticket)?{...ticket,goal:ticketTitle(ticket),incompatibleGoal:typeof ticket.plan?.goal==='string'?ticket.plan.goal:typeof ticket.plan?.ticket?.goal==='string'?ticket.plan.ticket.goal:typeof ticket.goal==='string'?ticket.goal:null,nodes:[],gates:[],events:list(ticket.activity),changes:[]}:projectTicket(ticket));
+    const tickets=list(options.data?.tickets).map(ticket=>{const view=isIncompatibleDraft(ticket)?{...ticket,goal:ticketTitle(ticket),incompatibleGoal:typeof ticket.plan?.goal==='string'?ticket.plan.goal:typeof ticket.plan?.ticket?.goal==='string'?ticket.plan.ticket.goal:typeof ticket.goal==='string'?ticket.goal:null,nodes:[],gates:[],events:list(ticket.activity),changes:[]}:projectTicket(ticket);const scheduled=scheduleOf(view,options.data?.series?.items);return scheduled?{...view,scheduled}:view;});
     const o={...options,data:{...options.data,tickets},L:language(options)}, {L,workspace,ui,data,mode,t,enabled,busy}=o;
     const page=ui.page||'overview';
     const tabs=[['overview',L('概览','Overview')],['tickets',L('任务','Tickets')],['schedules',L('计划','Schedules')],['agents',L('智能体','Agents')],['orchestrations',L('编排','Orchestrations')],['binding',L('工作区绑定','Workspace binding')]];
@@ -1946,7 +1976,7 @@ export function createFleetViews(React) {
     // Side-pane surface: the same shared Ticket detail, responsive via container
     // queries; workspace chrome (tabs / page header / dashboard jump) stays out.
     const sidePane=o.surface==='side-pane';
-    return h('div',{className:'fl-content',lang:options.language,...(sidePane?{'data-fleet-side-pane':''}:{})},h('div',{className:'fl-crumb'},row(h('strong',null,'oh-my-dsh-fleet'),h('span',{className:'fl-muted'},'/'),h('span',{'data-fleet-workspace-title':''},workspace?.title||workspace?.path||t('preview'))),h('div',{className:'fl-row fl-crumb-actions'},languageSelect(o),sidePane?button(t('refresh'),o.refresh,{disabled:data.pending||busy,className:'fl-btn fl-btn-ghost'}):o.surface==='session-tab'?button(L('在全屏 Dashboard 打开 ↗','Open in fullscreen Dashboard ↗'),o.openWorkspaceDashboard,{className:'fl-btn fl-btn-ghost','data-fleet-open-dashboard':''}):h(React.Fragment,null,button(t('toControl'),o.toControl,{className:'fl-btn fl-btn-ghost'}),button(t('returnToConversation'),o.returnToConversation,{className:'fl-btn fl-btn-ghost'})))),
+    return h('div',{className:'fl-content',lang:options.language,...(sidePane?{'data-fleet-side-pane':''}:{})},h('div',{className:'fl-crumb'},row(sidePane||o.surface==='session-tab'||typeof o.toControl!=='function'?h('strong',null,'oh-my-dsh-fleet'):h('button',{type:'button',className:'fl-crumb-root','data-fleet-crumb-root':'',onClick:o.toControl,title:L('回到 Fleet 总览','Back to Fleet overview'),'aria-label':L('oh-my-dsh-fleet，回到 Fleet 总览','oh-my-dsh-fleet, back to Fleet overview')},'oh-my-dsh-fleet'),h('span',{className:'fl-muted'},'/'),h('span',{'data-fleet-workspace-title':''},workspace?.title||workspace?.path||t('preview'))),h('div',{className:'fl-row fl-crumb-actions'},languageSelect(o),sidePane?button(t('refresh'),o.refresh,{disabled:data.pending||busy,className:'fl-btn fl-btn-ghost'}):o.surface==='session-tab'?button(L('在全屏 Dashboard 打开 ↗','Open in fullscreen Dashboard ↗'),o.openWorkspaceDashboard,{className:'fl-btn fl-btn-ghost','data-fleet-open-dashboard':''}):h(React.Fragment,null,button(t('toControl'),o.toControl,{className:'fl-btn fl-btn-ghost'}),button(t('returnToConversation'),o.returnToConversation,{className:'fl-btn fl-btn-ghost'})))),
       valid&&!sidePane&&h('nav',{className:'fl-tabs','aria-label':L('Fleet 工作区','Fleet workspace')},...tabs.map(([id,label])=>button(label,()=>o.navigate(id),{key:id,className:'fl-btn fl-btn-ghost','data-fleet-tab':id,'aria-current':parent===id?'page':undefined,'aria-pressed':parent===id}))),
       !sidePane&&h('header',{className:'fl-head'},h('div',null,h('div',{className:'fl-row'},h('h1',{id:'dsh-fleet-shell-title'},valid?titles[page]:t('title')),data.pluginVersion&&badge(`v${data.pluginVersion}`)),valid&&h('p',{'data-fleet-workspace-path':''},workspace.path)),valid&&row(button(t('refresh'),o.refresh,{disabled:data.pending||busy}),button(L('新建任务','New Ticket'),()=>o.openDialog({kind:'prepare'}),{className:'fl-btn fl-btn-primary',disabled:!data.ready||busy}))),
       !valid?h('div',{className:'fl-notice',role:'status'},t(workspace?'disabledTarget':'unavailable')):h(React.Fragment,null,
@@ -2097,7 +2127,7 @@ export function createFleetViews(React) {
     const cancelEdit=()=>{if(editing&&/^(gate|review|caps|gmodel|contract|summary|model|amodel):/.test(editing))detailEdits.current.delete(popout);if(dirty&&!saving){const fields=toFields(base);structural.current=null;current.current={...current.current,values:fields,dirty:false,structural:null};setValues(fields);setDirty(false);o.onDirtyChange?.(false);}setEditing(null);setEditCrits(null);setGateForm(null);setContractForm(null);setTargetForm(null);setSummaryForm(null);setModelForm(null);setDcritForm(null);};
     const applyEdit=()=>{
       if(editing?.startsWith('gate:')&&gateForm){
-        const ok=applyStructural(p=>applyGatePolicy(p,gateForm.gateId,{requireEvidence:gateForm.requireEvidence,rework:gateForm.reworkEnabled?{maxRounds:Number(gateForm.maxRounds),targetNodes:lines(gateForm.targetNodes),scopeNote:gateForm.scopeNote,reworkSession:gateForm.reworkSession}:{maxRounds:0}}));
+        const ok=applyStructural(p=>applyGatePolicy(p,gateForm.gateId,{requireEvidence:gateForm.requireEvidence,rework:(gateForm.reworkEnabled||popGate?.reviewer?.kind==='human')?{maxRounds:Number(gateForm.maxRounds),targetNodes:lines(gateForm.targetNodes),scopeNote:gateForm.scopeNote,reworkSession:gateForm.reworkSession}:{maxRounds:0}}));
         if(!ok)return;clearDetail(popout);setGateForm(null);
       }else if(['review','caps','gmodel'].includes(detailKind)){
         const field={review:'reviewTask',caps:'plannedCapabilities',gmodel:'modelSelection'}[detailKind];
@@ -2312,16 +2342,20 @@ export function createFleetViews(React) {
         popReviewNode&&popReviewNode.agentId!=null&&agents[popReviewNode.agentId]&&typeof o.openDialog==='function'&&row(button(L('保存审核 Agent 为模板','Save reviewer Agent as template'),()=>o.openDialog({kind:'template-from-node',ticketId:base.id,nodeId:popReviewNode.id}),{className:'fl-btn','data-fleet-save-agent-gate':popReviewNode.id,disabled:o.busy})),
         editing===`gate:${popGate.id}`&&gateForm?h('div',{className:'fl-stack fl-spaced'},
           h('label',{className:'fl-row fl-small'},h('input',{type:'checkbox',checked:gateForm.requireEvidence,disabled:locked,onChange:e=>setGateForm({...gateForm,requireEvidence:e.target.checked}),'data-fleet-gate-evidence':''}),L('必须提交结构化证据','Structured evidence required')),
-          h('label',{className:'fl-row fl-small'},h('input',{type:'checkbox',checked:gateForm.reworkEnabled,disabled:locked,onChange:e=>setGateForm({...gateForm,reworkEnabled:e.target.checked}),'data-fleet-gate-rework':''}),L('退回自动返工','Auto rework on return')),
-          gateForm.reworkEnabled&&h(React.Fragment,null,
-            h('label',{className:'fl-small'},L('最大自动返工轮数（0 关闭）','Max auto rework rounds (0 disables)'),h('input',{className:'fl-input',type:'number',min:0,value:gateForm.maxRounds,disabled:locked,onChange:e=>setGateForm({...gateForm,maxRounds:e.target.value}),'data-fleet-gate-maxrounds':''})),
+          popGate.reviewer?.kind==='human'
+            ?h('p',{className:'fl-small','data-fleet-gate-human-rework':''},L('人工退回始终返工，无限次、不计预算。','A human return always reworks: unlimited and never budgeted.'))
+            :h(React.Fragment,null,
+              h('label',{className:'fl-row fl-small'},h('input',{type:'checkbox',checked:gateForm.reworkEnabled,disabled:locked,onChange:e=>setGateForm({...gateForm,reworkEnabled:e.target.checked}),'data-fleet-gate-rework':''}),L('退回自动返工','Auto rework on return')),
+              gateForm.reworkEnabled&&h(React.Fragment,null,
+                h('label',{className:'fl-small'},L('最大自动返工轮数（0 关闭）','Max auto rework rounds (0 disables)'),h('input',{className:'fl-input',type:'number',min:0,value:gateForm.maxRounds,disabled:locked,onChange:e=>setGateForm({...gateForm,maxRounds:e.target.value}),'data-fleet-gate-maxrounds':''})))),
+          (popGate.reviewer?.kind==='human'||gateForm.reworkEnabled)&&h(React.Fragment,null,
             h('label',{className:'fl-small'},L('返工会话','Rework session'),h('select',{className:'fl-input',value:gateForm.reworkSession,disabled:locked,onChange:e=>setGateForm({...gateForm,reworkSession:e.target.value}),'data-fleet-gate-reworksession':''},h('option',{value:'reuse'},L('复用上一轮会话','Reuse previous session')),h('option',{value:'new'},L('每次新开会话','New session each round')))),
             h('label',{className:'fl-small'},L('返工目标节点（每行一个 ID，缺省来源节点）','Rework target nodes (one ID per line; default: source nodes)'),h('textarea',{className:'fl-input',rows:2,value:gateForm.targetNodes,disabled:locked,onChange:e=>setGateForm({...gateForm,targetNodes:e.target.value}),'data-fleet-gate-targets':''})),
             h('label',{className:'fl-small'},L('返工范围说明','Rework scope note'),h('textarea',{className:'fl-input',rows:2,value:gateForm.scopeNote,disabled:locked,onChange:e=>setGateForm({...gateForm,scopeNote:e.target.value}),'data-fleet-gate-scopenote':''}))),
           ibar())
         :h(React.Fragment,null,
           kv(L('结构化证据','Structured evidence'),popGate.requireEvidence?L('必须提交','Required'):L('不强制','Optional')),
-          kv(L('返工策略','Rework policy'),(()=>{const r=popGate.rework,isAgent=popGate.reviewer?.kind==='agent',rounds=r?.maxRounds??(isAgent?3:0),on=isAgent?rounds>0:r?.maxRounds!==0;return on?(isAgent?L(`开启 · 自动返工上限 ${rounds} 轮`,`Enabled · auto rework capped at ${rounds} rounds`):L('开启 · 人工退回无限次','Enabled · unlimited human returns')):L('关闭','Disabled');})()),
+          kv(L('返工策略','Rework policy'),(()=>{const r=popGate.rework,isAgent=popGate.reviewer?.kind==='agent',rounds=r?.maxRounds??(isAgent?3:0);return isAgent?(rounds>0?L(`开启 · 自动返工上限 ${rounds} 轮`,`Enabled · auto rework capped at ${rounds} rounds`):L('关闭','Disabled')):L('开启 · 人工退回无限次','Enabled · unlimited human returns');})()),
           kv(L('返工会话','Rework session'),popGate.rework?.reworkSession==='new'?L('每次新开','New each round'):L('复用上一轮会话','Reuse previous session')),
           list(popGate.rework?.targetNodes).length>0&&kv(L('返工目标','Rework targets'),popGate.rework.targetNodes.join(' · ')),
           popGate.rework?.scopeNote&&kv(L('范围说明','Scope note'),popGate.rework.scopeNote)))):null;
@@ -2448,6 +2482,7 @@ export function createFleetViews(React) {
     if (list(ticket.gates).some(gate => gate.status === 'returned' || gate.coverage === 'stale')) return {sec:'now', key:['审核待处理','Review needs attention'], tone:'danger', rank:2};
     if (waiting(ticket).some(gate => gate.reviewer?.kind === 'human')) return {sec:'now', key:['待人工审核','Awaiting review'], tone:'waiting', rank:3};
     if (ticket.status === 'running') return {sec:'running', key:['执行中','Running'], tone:'running', rank:3};
+    if (ticket.scheduled) return {sec:'scheduled', key:['已排期','Scheduled'], tone:'waiting', rank:3};
     if (ticket.status === 'draft' && !ticket.incompatible) return {sec:'draft', key:['草稿待启动','Draft not started'], tone:'neutral', rank:4};
     return null;
   };
@@ -2456,11 +2491,14 @@ export function createFleetViews(React) {
     const tab = o.ui?.tab ?? 'attention', showHidden = !!o.ui?.showHidden;
     const setTab = value => o.setUI({ tab: value });
     const setShowHidden = update => o.setUI({ showHidden: typeof update === 'function' ? update(showHidden) : update });
-    const tickets = list(projects).flatMap(project => list(project.tickets).map(ticket => ({ ...ticket, project })));
+    const tickets = list(projects).flatMap(project => list(project.tickets).map(ticket => {
+      const scheduled = scheduleOf(ticket, project.series);
+      return { ...ticket, project, ...(scheduled ? { scheduled } : {}) };
+    }));
     const row = ticket => {
       const context = attentionOf(ticket), title = ticketTitle(ticket), workspace = ticket.project.title || ticket.project.workspaceId;
-      const label = ticket.abandonedAt ? L('已放弃执行','Abandoned') : ticket.incompatible ? L('旧版草稿','Legacy draft') : context ? L(...context.key) : names[ticket.status] ? L(...names[ticket.status]) : ticket.status;
-      const tone = ticket.abandonedAt ? 'neutral' : ticket.incompatible ? 'waiting' : context?.tone || tones[ticket.status];
+      const label = ticket.abandonedAt ? L('已放弃执行','Abandoned') : ticket.incompatible ? L('旧版草稿','Legacy draft') : ticket.scheduled ? scheduleLabel(ticket.scheduled,L) : context ? L(...context.key) : names[ticket.status] ? L(...names[ticket.status]) : ticket.status;
+      const tone = ticket.abandonedAt ? 'neutral' : ticket.incompatible ? 'waiting' : ticket.scheduled ? 'waiting' : context?.tone || tones[ticket.status];
       return h('button',{key:ticket.project.workspaceId + ':' + ticket.id,type:'button',className:'fl-grow fl-root-ticket',
         'data-fleet-root-ticket':ticket.id,'data-fleet-root-workspace':ticket.project.workspaceId,
         onClick:() => o.openTicket(ticket.project.workspaceId,ticket.id)},
@@ -2480,10 +2518,10 @@ export function createFleetViews(React) {
       button(L('重试','Retry'),() => o.refresh(),{className:'fl-btn fl-btn-sm',disabled:pending}));
     const attention = () => {
       const by = sec => tickets.filter(ticket => attentionOf(ticket)?.sec === sec).sort((a,b) => attentionOf(a).rank - attentionOf(b).rank);
-      const now = by('now'), running = by('running'), draft = by('draft');
+      const now = by('now'), running = by('running'), scheduled = by('scheduled'), draft = by('draft');
       const hidden = tickets.filter(hiddenReason);
       const doneCount = hidden.filter(ticket => hiddenReason(ticket) === 'done').length, abandonedCount = hidden.length - doneCount;
-      const empty = !now.length && !running.length && !draft.length;
+      const empty = !now.length && !running.length && !scheduled.length && !draft.length;
       const nowAt = Date.now();
       const upcoming = list(series).flatMap(item => projectSeries(item,nowAt,nowAt + 86400000)).filter(event => event.state === 'upcoming').length;
       return h(React.Fragment,null,
@@ -2496,6 +2534,7 @@ export function createFleetViews(React) {
         !empty && h('div',{className:'fl-glist'},
           section(['需要现在处理','Needs action now'],now,'danger'),
           section(['执行中','Running'],running,'running'),
+          section(['已排期','Scheduled'],scheduled,'waiting'),
           section(['待确认的草稿','Drafts to confirm'],draft,'neutral')),
         empty && !unreadable.length && h('div',{className:'fl-card fl-empty'},h('h2',null,L('没有需要你处理的事项','Nothing needs your attention'))),
         ...unreadable.map(readError),

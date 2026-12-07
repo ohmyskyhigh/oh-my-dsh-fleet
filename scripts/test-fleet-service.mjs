@@ -55,6 +55,28 @@ test('two Services merge independent writes and stale same-Ticket CAS cannot ove
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1); assert.equal(results.find(r => r.status === 'rejected').reason.code, 'stale-revision'); assert.equal(f.service.health.ready, true); assert.equal(other.health.ready, true);
   assert.equal((await f.service.read('a')).length, 2);
 });
+test('draft deletion and a competing dependency creation serialize on the same workspace chain', async t => {
+  const f = await fixture(t), other = await f.open(), draft = await f.save();
+  const [deletion, dependency] = await Promise.allSettled([
+    f.human('deleteDraftTicket', [draft.id, draft.revision]),
+    other.saveDraftTicket('a', {id:'downstream', plan:{goal:'Wait', ticketDependencies:[draft.id]}})
+  ]);
+  const ids = (await f.service.read('a')).map(row => row.id);
+  if (deletion.status === 'fulfilled') {
+    assert.equal(dependency.reason.code, 'unknown-ticket'); assert.deepEqual(ids, []);
+  } else {
+    assert.equal(deletion.reason.code, 'ticket-referenced'); assert.equal(dependency.status, 'fulfilled');
+    assert.deepEqual(ids, [draft.id, 'downstream']);
+  }
+  assert(f.service.health.ready && other.health.ready);
+});
+test('failed draft deletion publication leaves the old Ticket visible on reopen', async t => {
+  const f = await fixture(t), draft = await f.save();
+  f.fail(true);
+  await assert.rejects(f.human('deleteDraftTicket', [draft.id, draft.revision]), /publication failed/);
+  const reopened = await f.open();
+  assert.deepEqual(await reopened.read('a', draft.id), draft);
+});
 test('dynamic Workspace registration loads existing Tickets before another save', async t => {
   const f = await fixture(t); await f.save('existing'); const late = await f.open({ b: f.workspacePaths.b }); await late.registerWorkspace('a', f.workspacePaths.a);
   assert.equal((await late.read('a', 'existing')).plan.goal, 'Build and verify'); await late.saveDraftTicket('a', { id: 'new', plan: { goal: 'new' } }); assert.equal((await f.service.read('a')).length, 2);

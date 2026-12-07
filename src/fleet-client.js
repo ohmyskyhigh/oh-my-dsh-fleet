@@ -268,7 +268,7 @@ export function createFleetPlugin(require) {
         return h('section',{ref:panelRef,className:'dsh-fleet-shell','data-dsh-fleet-shell':'',lang:locale.language==='zh'?'zh-CN':'en','data-fleet-panel-workspace-id':workspace&&enabled?workspace.workspaceId:'','aria-labelledby':'dsh-fleet-shell-title'},h('style',null,fleetStyles),views.renderDashboard({
           t,...locale,setLanguagePreference:languageStore.setPreference,workspace,mode:localizeError(mode,t),enabled,members,sessionMap,openChat,ui:{...localizeError(ui,t),dialogError:fleetErrorText(ui.dialogError,t),notice:ui.notice?t(ui.notice):null},data:localizeError(view.data,t),busy:view.busy,
           setUI:patch=>setUI(id,patch),navigate:(page,patch={})=>page==='ticket'?navigateTicket(id,patch.ticketId):setUI(id,{page,error:null,notice:null,dialog:null,...patch}),openDialog:dialog=>dialog.kind==='prepare'?createTicket():setUI(id,{dialog,dialogError:null,error:null,notice:null}),createTicket,creatingTicket,recreateDraft:ticket=>createDraftConversation(id,locale.language,ticket.id),
-          act:action,refresh:()=>requestView(id),toControl:()=>ctx.layout.selectPanel(CONTROL_ID),returnToConversation:()=>ctx.layout.selectPanel(null),
+          act:action,refresh:()=>requestView(id),toControl:()=>{setOverviewUI({tab:'attention'});ctx.layout.selectPanel(CONTROL_ID);},returnToConversation:()=>ctx.layout.selectPanel(null),
           onDraftDirtyChange:draftDirtyTracker(id,null,()=>ui.ticketId)
         }));
       }
